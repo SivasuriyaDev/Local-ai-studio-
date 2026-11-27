@@ -1,9 +1,14 @@
 package com.devx.ai.ui
 
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -16,6 +21,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
@@ -24,6 +30,8 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -78,15 +86,44 @@ fun ModelsScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
+    val nativeEngineReady = remember { llamaBridge.isNativeEngineAvailable() }
     var ramSnapshot by remember { mutableStateOf(llamaBridge.getMemorySnapshotMb()) }
     var endpointInput by remember { mutableStateOf(settings.localEndpointUrl) }
     var downloadedFiles by remember { mutableStateOf(inferenceClient.listDownloadedGgufFiles()) }
-    var ggufReport by remember { mutableStateOf<Pair<String, GgufHeaderResult>?>(null) }
+    var ggufReport by remember { mutableStateOf<Triple<String, Uri, GgufHeaderResult>?>(null) }
     var statusMsg by remember { mutableStateOf<String?>(null) }
+    var isLoadingModel by remember { mutableStateOf(false) }
 
     var pendingDownload by remember { mutableStateOf<GgufCatalogItem?>(null) }
     var activeDownloadId by remember { mutableStateOf<String?>(null) }
     var downloadProgress by remember { mutableIntStateOf(0) }
+
+    fun loadNativeFile(file: File) {
+        scope.launch {
+            isLoadingModel = true
+            statusMsg = "Loading ${file.name} into built-in llama.cpp ARM64 engine..."
+            val res = llamaBridge.loadModel(file, settings.contextLength, settings.threads)
+            isLoadingModel = false
+            ramSnapshot = llamaBridge.getMemorySnapshotMb()
+            res.onSuccess { modelName ->
+                onUpdateRuntime(
+                    ActiveRuntimeState(
+                        connected = true,
+                        mode = "native_gguf",
+                        modelName = modelName,
+                        endpointUrl = file.absolutePath,
+                        estimatedRamMb = ((file.length() / (1024 * 1024)) * 1.35).toInt() + 250,
+                        statusMessage = "Loaded natively in llama.cpp (100% offline)"
+                    )
+                )
+                statusMsg = "Model connected & ready for offline chat: $modelName"
+                onAudit("native_gguf_load", "models", "Loaded $modelName in built-in llama.cpp", "ok")
+            }.onFailure { ex ->
+                statusMsg = ex.message ?: "Failed to load GGUF model"
+                onAudit("native_gguf_load", "models", "Load failed: ${ex.message}", "error")
+            }
+        }
+    }
 
     val ggufPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -103,17 +140,17 @@ fun ModelsScreen(
                     } else {
                         GgufHeaderResult(valid = false, error = "Could not read 24-byte GGUF header")
                     }
-                    name to parsed
+                    Triple(name, uri, parsed)
                 }
                 withContext(Dispatchers.Main) {
-                    res.onSuccess { pair ->
-                        ggufReport = pair
-                        statusMsg = if (pair.second.valid) {
-                            "Verified GGUF v${pair.second.version}: ${pair.second.tensorCount} tensors"
+                    res.onSuccess { triple ->
+                        ggufReport = triple
+                        statusMsg = if (triple.third.valid) {
+                            "Verified GGUF v${triple.third.version} (${triple.third.tensorCount} tensors). Tap 'Import & Load Now' below."
                         } else {
-                            pair.second.error ?: "Invalid GGUF file"
+                            triple.third.error ?: "Invalid GGUF file"
                         }
-                        onAudit("gguf_inspect", "models", "Inspected ${pair.first}: valid=${pair.second.valid}", if (pair.second.valid) "ok" else "error")
+                        onAudit("gguf_inspect", "models", "Inspected ${triple.first}: valid=${triple.third.valid}", if (triple.third.valid) "ok" else "error")
                     }.onFailure { ex ->
                         statusMsg = "Inspect failed: ${ex.message}"
                     }
@@ -141,8 +178,11 @@ fun ModelsScreen(
             activeDownloadId = null
             downloadedFiles = inferenceClient.listDownloadedGgufFiles()
             res.onSuccess { file ->
-                statusMsg = "Downloaded ${file.name} (${file.length() / (1024 * 1024)} MB)"
+                statusMsg = "Downloaded ${file.name} (${file.length() / (1024 * 1024)} MB). Loading into llama.cpp..."
                 onAudit("model_download", "models", "Downloaded ${item.name}", "ok")
+                if (nativeEngineReady) {
+                    loadNativeFile(file)
+                }
             }.onFailure { ex ->
                 statusMsg = "Download stopped: ${ex.message}"
             }
@@ -160,9 +200,13 @@ fun ModelsScreen(
         contentPadding = PaddingValues(12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // 6GB RAM Live Telemetry Card
+        // Active Connection Banner + RAM Budget
         item {
-            Card(colors = devxCardColors(), border = devxCardBorder(), shape = DevxCardShape) {
+            Card(
+                colors = devxCardColors(),
+                border = devxCardBorder(highlight = runtimeState.connected),
+                shape = DevxCardShape
+            ) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -172,10 +216,51 @@ fun ModelsScreen(
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(Icons.Filled.Memory, contentDescription = null, tint = DevxColors.AccentBlueLight, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
-                            Text("On-Device RAM Budget", color = DevxColors.TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                            Column {
+                                Text("Built-In llama.cpp Engine & RAM", color = DevxColors.TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    if (nativeEngineReady) "Native ARM64 llama.cpp ready (no external server needed)"
+                                    else "Rebuild APK with CI workflow to bundle native llama.cpp",
+                                    color = if (nativeEngineReady) DevxColors.Success else DevxColors.Warning,
+                                    fontSize = 11.sp
+                                )
+                            }
                         }
                         TextButton(onClick = { ramSnapshot = llamaBridge.getMemorySnapshotMb() }) {
                             Text("Refresh", color = DevxColors.AccentBlueLight, fontSize = 11.sp)
+                        }
+                    }
+
+                    if (runtimeState.connected) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(DevxColors.SuccessBg)
+                                .padding(10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                                Icon(Icons.Filled.CheckCircle, contentDescription = null, tint = DevxColors.Success, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Column {
+                                    Text("Connected: ${runtimeState.modelName}", color = DevxColors.Success, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                    Text(
+                                        if (runtimeState.mode == "native_gguf") "Mode: Built-In Offline GGUF" else "Mode: Local HTTP (${runtimeState.endpointUrl})",
+                                        color = DevxColors.TextSecondary,
+                                        fontSize = 10.sp
+                                    )
+                                }
+                            }
+                            TextButton(onClick = {
+                                scope.launch {
+                                    llamaBridge.unloadModel()
+                                    onUpdateRuntime(ActiveRuntimeState())
+                                    ramSnapshot = llamaBridge.getMemorySnapshotMb()
+                                    statusMsg = "Unloaded model & freed RAM"
+                                }
+                            }) { Text("Unload", color = DevxColors.Danger, fontSize = 11.sp) }
                         }
                     }
 
@@ -197,82 +282,6 @@ fun ModelsScreen(
             }
         }
 
-        // Local llama-server / Ollama Connector Card
-        item {
-            Card(colors = devxCardColors(), border = devxCardBorder(highlight = runtimeState.connected), shape = DevxCardShape) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Filled.Link, contentDescription = null, tint = DevxColors.AccentBlueLight, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(8.dp))
-                        Text("Local Inference Runtime (Offline)", color = DevxColors.TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                    Text(
-                        "Connect a local OpenAI-compatible runtime running on this phone (Termux llama-server at http://127.0.0.1:8080 or Ollama at http://127.0.0.1:11434) for 100% offline chat.",
-                        color = DevxColors.TextSecondary,
-                        fontSize = 11.sp,
-                        lineHeight = 16.sp
-                    )
-                    OutlinedTextField(
-                        value = endpointInput,
-                        onValueChange = { endpointInput = it },
-                        modifier = Modifier.fillMaxWidth(),
-                        singleLine = true,
-                        label = { Text("Local Server URL") },
-                        colors = devxTextFieldColors(),
-                        shape = DevxButtonShape
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(
-                            onClick = {
-                                val cleanUrl = endpointInput.trim()
-                                onUpdateSettings(settings.copy(localEndpointUrl = cleanUrl))
-                                scope.launch {
-                                    statusMsg = "Probing $cleanUrl/v1/models..."
-                                    inferenceClient.probeLocalServer(cleanUrl).onSuccess { modelId ->
-                                        onUpdateRuntime(
-                                            ActiveRuntimeState(
-                                                connected = true,
-                                                mode = "local_http",
-                                                modelName = modelId,
-                                                endpointUrl = cleanUrl,
-                                                statusMessage = "Connected to $modelId"
-                                            )
-                                        )
-                                        statusMsg = "Connected to local model: $modelId"
-                                        onAudit("runtime_connect", "models", "Connected $cleanUrl ($modelId)", "ok")
-                                    }.onFailure { ex ->
-                                        onUpdateRuntime(ActiveRuntimeState(connected = false, statusMessage = ex.message ?: "Connection failed"))
-                                        statusMsg = "Could not connect: ${ex.message}"
-                                    }
-                                }
-                            },
-                            colors = ButtonDefaults.buttonColors(containerColor = DevxColors.AccentBlue),
-                            shape = DevxButtonShape
-                        ) { Text("Connect Local Server", fontSize = 12.sp) }
-
-                        if (runtimeState.connected) {
-                            OutlinedButton(
-                                onClick = {
-                                    onUpdateRuntime(ActiveRuntimeState())
-                                    statusMsg = "Disconnected local runtime"
-                                },
-                                shape = DevxButtonShape,
-                                border = devxCardBorder()
-                            ) { Text("Unload", color = DevxColors.Danger, fontSize = 12.sp) }
-                        }
-                    }
-
-                    if (runtimeState.connected) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Icon(Icons.Filled.CheckCircle, contentDescription = null, tint = DevxColors.Success, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Active: ${runtimeState.modelName} @ ${runtimeState.endpointUrl}", color = DevxColors.Success, fontSize = 11.sp)
-                        }
-                    }
-                }
-            }
-        }
-
         // Status Banner
         if (statusMsg != null) {
             item {
@@ -282,16 +291,18 @@ fun ModelsScreen(
             }
         }
 
-        // Import & Verify Local GGUF Binary Header
+        // Downloaded & On-Device GGUF Models (Direct Load!)
         item {
             Card(colors = devxCardColors(), border = devxCardBorder(), shape = DevxCardShape) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("Import & Verify Local .gguf File", color = DevxColors.TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    Text("On-Device Offline GGUF Models", color = DevxColors.TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
                     Text(
-                        "Inspects the real binary GGUF magic header, format version, tensor count, and 6GB RAM compatibility budget.",
+                        "Download any Q4_K_M model below or import a .gguf file from phone storage. Tap Load to run 100% offline directly inside DEVX AI — zero Termux or server needed.",
                         color = DevxColors.TextSecondary,
-                        fontSize = 11.sp
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp
                     )
+
                     OutlinedButton(
                         onClick = { ggufPicker.launch(arrayOf("*/*")) },
                         shape = DevxButtonShape,
@@ -304,19 +315,43 @@ fun ModelsScreen(
 
                     val rep = ggufReport
                     if (rep != null) {
-                        val (name, r) = rep
+                        val (name, uri, r) = rep
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(8.dp))
                                 .background(if (r.valid) DevxColors.SuccessBg else DevxColors.DangerBg)
                                 .padding(10.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Text(name, color = DevxColors.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                             if (r.valid) {
                                 Text("GGUF v${r.version} · ${r.tensorCount} tensors · ${r.fileSizeMb} MB", color = DevxColors.Success, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
                                 Text(r.compatibilityNote, color = DevxColors.TextPrimary, fontSize = 11.sp)
+                                Button(
+                                    onClick = {
+                                        scope.launch {
+                                            isLoadingModel = true
+                                            statusMsg = "Importing $name into app storage..."
+                                            val imported = inferenceClient.importUriToModelsDir(uri, name)
+                                            imported.onSuccess { localFile ->
+                                                downloadedFiles = inferenceClient.listDownloadedGgufFiles()
+                                                ggufReport = null
+                                                loadNativeFile(localFile)
+                                            }.onFailure { ex ->
+                                                isLoadingModel = false
+                                                statusMsg = "Import failed: ${ex.message}"
+                                            }
+                                        }
+                                    },
+                                    enabled = !isLoadingModel,
+                                    colors = ButtonDefaults.buttonColors(containerColor = DevxColors.AccentBlue),
+                                    shape = DevxButtonShape
+                                ) {
+                                    Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(if (isLoadingModel) "Importing & Loading..." else "Import & Load Now", fontSize = 12.sp)
+                                }
                             } else {
                                 Text(r.error ?: "Invalid GGUF binary", color = DevxColors.Danger, fontSize = 11.sp)
                             }
@@ -324,29 +359,32 @@ fun ModelsScreen(
                     }
 
                     if (downloadedFiles.isNotEmpty()) {
-                        Text("Downloaded GGUF Files (${downloadedFiles.size})", color = DevxColors.TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        Text("Ready on Phone (${downloadedFiles.size})", color = DevxColors.Success, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                         downloadedFiles.forEach { f: File ->
+                            val isActive = runtimeState.connected && runtimeState.mode == "native_gguf" && runtimeState.modelName == f.name
                             Row(
-                                modifier = Modifier.fillMaxWidth(),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(DevxColors.BgCanvas)
+                                    .border(1.dp, if (isActive) DevxColors.Success else DevxColors.Border, RoundedCornerShape(8.dp))
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
                                 horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text(
-                                    "${f.name} (${f.length() / (1024 * 1024)} MB)",
-                                    color = DevxColors.TextPrimary,
-                                    fontSize = 11.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                TextButton(onClick = {
-                                    scope.launch {
-                                        val res = llamaBridge.loadModel(f, settings.contextLength, settings.threads)
-                                        statusMsg = res.fold(
-                                            onSuccess = { "Verified native GGUF header for ${f.name}" },
-                                            onFailure = { it.message ?: "Native llama.cpp loader needs linked llama.cpp weights or Termux llama-server" }
-                                        )
-                                    }
-                                }) { Text("Load", color = DevxColors.AccentBlueLight, fontSize = 11.sp) }
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(f.name, color = DevxColors.TextPrimary, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                                    Text("${f.length() / (1024 * 1024)} MB on disk", color = DevxColors.TextMuted, fontSize = 10.sp)
+                                }
+                                Button(
+                                    onClick = { loadNativeFile(f) },
+                                    enabled = !isLoadingModel,
+                                    colors = ButtonDefaults.buttonColors(containerColor = if (isActive) DevxColors.BgElevated else DevxColors.AccentBlue),
+                                    shape = DevxButtonShape,
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                                ) {
+                                    Text(if (isActive) "Loaded" else if (isLoadingModel) "..." else "Load", fontSize = 11.sp)
+                                }
                             }
                         }
                     }
@@ -354,45 +392,10 @@ fun ModelsScreen(
             }
         }
 
-        // Generation Controls (Context, Temperature, Max Tokens, Threads)
-        item {
-            Card(colors = devxCardColors(), border = devxCardBorder(), shape = DevxCardShape) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("Inference Parameters (6GB RAM Safe)", color = DevxColors.TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-
-                    Text("Context Length (n_ctx): ${settings.contextLength}", color = DevxColors.TextSecondary, fontSize = 12.sp)
-                    Slider(
-                        value = settings.contextLength.toFloat(),
-                        onValueChange = { onUpdateSettings(settings.copy(contextLength = (it.toInt() / 512) * 512)) },
-                        valueRange = 512f..4096f,
-                        steps = 6,
-                        colors = SliderDefaults.colors(thumbColor = DevxColors.AccentBlueLight, activeTrackColor = DevxColors.AccentBlue)
-                    )
-
-                    Text("Temperature: ${String.format(Locale.US, "%.2f", settings.temperature)}", color = DevxColors.TextSecondary, fontSize = 12.sp)
-                    Slider(
-                        value = settings.temperature,
-                        onValueChange = { onUpdateSettings(settings.copy(temperature = it)) },
-                        valueRange = 0.0f..1.2f,
-                        colors = SliderDefaults.colors(thumbColor = DevxColors.AccentBlueLight, activeTrackColor = DevxColors.AccentBlue)
-                    )
-
-                    Text("Max Output Tokens: ${settings.maxTokens} · CPU Threads: ${settings.threads}", color = DevxColors.TextSecondary, fontSize = 12.sp)
-                    Slider(
-                        value = settings.maxTokens.toFloat(),
-                        onValueChange = { onUpdateSettings(settings.copy(maxTokens = (it.toInt() / 128) * 128)) },
-                        valueRange = 128f..2048f,
-                        steps = 14,
-                        colors = SliderDefaults.colors(thumbColor = DevxColors.AccentBlueLight, activeTrackColor = DevxColors.AccentBlue)
-                    )
-                }
-            }
-        }
-
-        // Curated 6GB RAM GGUF Catalog
+        // Curated 6GB RAM GGUF Catalog (Direct Download + Auto-Load)
         item {
             Text(
-                "Curated 6GB RAM GGUF Model Catalog",
+                "Download Quantized GGUF Models (6GB RAM Safe)",
                 color = DevxColors.TextPrimary,
                 fontSize = 14.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -402,7 +405,7 @@ fun ModelsScreen(
 
         items(GgufParser.CATALOG, key = { it.id }) { item ->
             val isDownloading = activeDownloadId == item.id
-            val alreadyLocal = downloadedFiles.any { it.name == item.fileName }
+            val localFile = downloadedFiles.firstOrNull { it.name == item.fileName }
             Card(colors = devxCardColors(), border = devxCardBorder(), shape = DevxCardShape) {
                 Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Row(
@@ -437,23 +440,181 @@ fun ModelsScreen(
                             }
                         }
                     } else {
-                        OutlinedButton(
-                            onClick = {
-                                if (settings.askBeforeExternalDownload) {
-                                    pendingDownload = item
-                                } else {
-                                    startDownload(item)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (localFile != null) {
+                                Button(
+                                    onClick = { loadNativeFile(localFile) },
+                                    enabled = !isLoadingModel,
+                                    colors = ButtonDefaults.buttonColors(containerColor = DevxColors.AccentBlue),
+                                    shape = DevxButtonShape
+                                ) {
+                                    Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(15.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Load Model", fontSize = 12.sp)
                                 }
-                            },
-                            enabled = activeDownloadId == null,
-                            shape = DevxButtonShape,
-                            border = devxCardBorder(highlight = !alreadyLocal)
-                        ) {
-                            Icon(Icons.Filled.Download, contentDescription = null, tint = DevxColors.AccentBlueLight, modifier = Modifier.size(15.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text(if (alreadyLocal) "Re-download GGUF" else "Download GGUF (${item.sizeMb} MB)", color = DevxColors.TextPrimary, fontSize = 12.sp)
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    if (settings.askBeforeExternalDownload) {
+                                        pendingDownload = item
+                                    } else {
+                                        startDownload(item)
+                                    }
+                                },
+                                enabled = activeDownloadId == null,
+                                shape = DevxButtonShape,
+                                border = devxCardBorder(highlight = localFile == null)
+                            ) {
+                                Icon(Icons.Filled.Download, contentDescription = null, tint = DevxColors.AccentBlueLight, modifier = Modifier.size(15.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(if (localFile != null) "Re-download" else "Download (${item.sizeMb} MB)", color = DevxColors.TextPrimary, fontSize = 12.sp)
+                            }
                         }
                     }
+                }
+            }
+        }
+
+        // Optional Local HTTP Server Connector (Termux llama-server / Ollama / PC LAN)
+        item {
+            Card(colors = devxCardColors(), border = devxCardBorder(), shape = DevxCardShape) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Filled.Link, contentDescription = null, tint = DevxColors.AccentBlueLight, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Optional: External Local Server (Termux / Ollama / PC)", color = DevxColors.TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    Text(
+                        "Only needed if you run llama-server in Termux or Ollama/LM Studio on your Wi-Fi PC. Supports OpenAI /v1/models and Ollama /api/tags.",
+                        color = DevxColors.TextSecondary,
+                        fontSize = 11.sp,
+                        lineHeight = 16.sp
+                    )
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        listOf(
+                            "Termux :8080" to "http://127.0.0.1:8080",
+                            "Ollama :11434" to "http://127.0.0.1:11434",
+                            "LM Studio :1234" to "http://127.0.0.1:1234"
+                        ).forEach { (label, url) ->
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(DevxColors.BgElevated)
+                                    .clickable { endpointInput = url }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                            ) {
+                                Text(label, color = DevxColors.AccentBlueLight, fontSize = 11.sp)
+                            }
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = endpointInput,
+                        onValueChange = { endpointInput = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        label = { Text("Server URL (e.g. http://192.168.1.5:11434)") },
+                        colors = devxTextFieldColors(),
+                        shape = DevxButtonShape
+                    )
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = {
+                                val cleanUrl = inferenceClient.normalizeUrl(endpointInput)
+                                endpointInput = cleanUrl
+                                onUpdateSettings(settings.copy(localEndpointUrl = cleanUrl))
+                                scope.launch {
+                                    statusMsg = "Probing $cleanUrl..."
+                                    inferenceClient.probeLocalServer(cleanUrl).onSuccess { modelId ->
+                                        onUpdateRuntime(
+                                            ActiveRuntimeState(
+                                                connected = true,
+                                                mode = "local_http",
+                                                modelName = modelId,
+                                                endpointUrl = cleanUrl,
+                                                statusMessage = "Connected to $modelId"
+                                            )
+                                        )
+                                        statusMsg = "Connected to server model: $modelId"
+                                        onAudit("runtime_connect", "models", "Connected $cleanUrl ($modelId)", "ok")
+                                    }.onFailure { ex ->
+                                        statusMsg = ex.message ?: "Connection failed"
+                                    }
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = DevxColors.AccentBlue),
+                            shape = DevxButtonShape
+                        ) { Text("Connect URL", fontSize = 12.sp) }
+
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch {
+                                    statusMsg = "Scanning localhost ports 8080, 11434, 1234..."
+                                    inferenceClient.autoDetectLocalServer().onSuccess { (foundUrl, modelId) ->
+                                        endpointInput = foundUrl
+                                        onUpdateSettings(settings.copy(localEndpointUrl = foundUrl))
+                                        onUpdateRuntime(
+                                            ActiveRuntimeState(
+                                                connected = true,
+                                                mode = "local_http",
+                                                modelName = modelId,
+                                                endpointUrl = foundUrl,
+                                                statusMessage = "Auto-connected to $modelId"
+                                            )
+                                        )
+                                        statusMsg = "Auto-detected $modelId at $foundUrl"
+                                    }.onFailure { ex ->
+                                        statusMsg = ex.message ?: "No local server detected"
+                                    }
+                                }
+                            },
+                            shape = DevxButtonShape,
+                            border = devxCardBorder()
+                        ) {
+                            Icon(Icons.Filled.Search, contentDescription = null, tint = DevxColors.AccentBlueLight, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Auto-Detect", color = DevxColors.TextPrimary, fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Generation Controls (Context, Temperature, Max Tokens, Threads)
+        item {
+            Card(colors = devxCardColors(), border = devxCardBorder(), shape = DevxCardShape) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Inference Parameters (6GB RAM Safe)", color = DevxColors.TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+
+                    Text("Context Length (n_ctx): ${settings.contextLength}", color = DevxColors.TextSecondary, fontSize = 12.sp)
+                    Slider(
+                        value = settings.contextLength.toFloat(),
+                        onValueChange = { onUpdateSettings(settings.copy(contextLength = (it.toInt() / 512) * 512)) },
+                        valueRange = 512f..4096f,
+                        steps = 6,
+                        colors = SliderDefaults.colors(thumbColor = DevxColors.AccentBlueLight, activeTrackColor = DevxColors.AccentBlue)
+                    )
+
+                    Text("Temperature: ${String.format(Locale.US, "%.2f", settings.temperature)}", color = DevxColors.TextSecondary, fontSize = 12.sp)
+                    Slider(
+                        value = settings.temperature,
+                        onValueChange = { onUpdateSettings(settings.copy(temperature = it)) },
+                        valueRange = 0.0f..1.2f,
+                        colors = SliderDefaults.colors(thumbColor = DevxColors.AccentBlueLight, activeTrackColor = DevxColors.AccentBlue)
+                    )
+
+                    Text("Max Output Tokens: ${settings.maxTokens} · CPU Threads: ${settings.threads}", color = DevxColors.TextSecondary, fontSize = 12.sp)
+                    Slider(
+                        value = settings.maxTokens.toFloat(),
+                        onValueChange = { onUpdateSettings(settings.copy(maxTokens = (it.toInt() / 128) * 128)) },
+                        valueRange = 128f..1024f,
+                        steps = 6,
+                        colors = SliderDefaults.colors(thumbColor = DevxColors.AccentBlueLight, activeTrackColor = DevxColors.AccentBlue)
+                    )
                 }
             }
         }
@@ -469,7 +630,7 @@ fun ModelsScreen(
             title = { Text("Approve External Download?", color = DevxColors.TextPrimary) },
             text = {
                 Text(
-                    "Download ${target.name} (${target.sizeMb} MB) from Hugging Face to app external storage?",
+                    "Download ${target.name} (${target.sizeMb} MB) from Hugging Face to phone storage? It will auto-load for 100% offline chat.",
                     color = DevxColors.TextSecondary
                 )
             },
@@ -480,7 +641,7 @@ fun ModelsScreen(
                         startDownload(target)
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = DevxColors.AccentBlue)
-                ) { Text("Download") }
+                ) { Text("Download & Load") }
             },
             dismissButton = {
                 TextButton(onClick = { pendingDownload = null }) { Text("Cancel", color = DevxColors.TextSecondary) }

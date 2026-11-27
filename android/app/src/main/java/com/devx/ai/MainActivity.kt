@@ -301,6 +301,7 @@ private fun DevxAppRoot(
 
                 "chat" -> ChatScreen(
                     db = db,
+                    llamaBridge = llamaBridge,
                     inferenceClient = inferenceClient,
                     runtimeState = runtimeState,
                     settings = settings,

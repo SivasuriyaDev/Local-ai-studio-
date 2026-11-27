@@ -65,6 +65,7 @@ import com.devx.ai.data.DevxDatabase
 import com.devx.ai.data.DevxSettings
 import com.devx.ai.engine.ActiveRuntimeState
 import com.devx.ai.engine.ChatTurn
+import com.devx.ai.engine.LlamaBridge
 import com.devx.ai.engine.LocalInferenceClient
 import com.devx.ai.rag.LocalRagEngine
 import kotlinx.coroutines.Dispatchers
@@ -75,6 +76,7 @@ import java.util.UUID
 @Composable
 fun ChatScreen(
     db: DevxDatabase,
+    llamaBridge: LlamaBridge,
     inferenceClient: LocalInferenceClient,
     runtimeState: ActiveRuntimeState,
     settings: DevxSettings,
@@ -169,19 +171,19 @@ fun ChatScreen(
             messages = withContext(Dispatchers.IO) { db.chatDao().getMessages(sessionId) }
             sessions = withContext(Dispatchers.IO) { db.chatDao().getSessions() }
 
-            // Strict Honesty: Never pretend AI inference is working if no local runtime is connected
-            if (!runtimeState.connected || runtimeState.mode != "local_http") {
+            // Strict Honesty: Never pretend AI inference is working if no local model or server is active
+            if (!runtimeState.connected || (runtimeState.mode != "local_http" && runtimeState.mode != "native_gguf")) {
                 val honestMsg = if (language == "ta") {
-                    "உள்ளூர் AI மாடல் எதுவும் இணைக்கப்படவில்லை. போலி பதில் உருவாக்கப்படாது.\n\nModels தாவலுக்கு சென்று Termux llama-server (http://127.0.0.1:8080) அல்லது Ollama-வை இணைக்கவும், அல்லது GGUF கோப்பை இறக்குமதி செய்யவும்."
+                    "உள்ளூர் AI மாடல் எதுவும் ஏற்றப்படவில்லை. போலி பதில் உருவாக்கப்படாது.\n\nModels தாவலுக்கு சென்று Qwen2.5-Coder GGUF மாடலை பதிவிறக்கம் செய்து Load அழுத்தவும் (இன்டர்நெட் இல்லாமல் நேரடியாக போனில் இயங்கும்)."
                 } else {
-                    "No active local AI inference server is connected — DEVX AI refuses to fabricate fake responses.\n\nOpen the Models tab to connect Termux llama-server (http://127.0.0.1:8080) or Ollama, or verify & download a quantized Q4_K_M GGUF model for 6GB RAM."
+                    "No local AI model is loaded yet — DEVX AI refuses to fabricate fake responses.\n\nOpen the Models tab to download & load Qwen2.5-Coder GGUF (runs 100% offline directly inside the app), or connect a local server URL."
                 }
                 val botMsg = ChatMessageEntity(
                     id = UUID.randomUUID().toString(),
                     sessionId = sessionId,
                     role = "assistant",
                     content = honestMsg,
-                    modelUsed = "No Model Connected"
+                    modelUsed = "No Model Loaded"
                 )
                 withContext(Dispatchers.IO) { db.chatDao().insertMessage(botMsg) }
                 messages = withContext(Dispatchers.IO) { db.chatDao().getMessages(sessionId) }
@@ -221,16 +223,24 @@ fun ChatScreen(
                 historyTurns.add(ChatTurn(m.role, m.content))
             }
 
-            val result = inferenceClient.chatCompletion(
-                endpointUrl = runtimeState.endpointUrl,
-                modelName = runtimeState.modelName,
-                messages = historyTurns,
-                temperature = settings.temperature,
-                maxTokens = settings.maxTokens
-            )
+            val result = if (runtimeState.mode == "native_gguf") {
+                llamaBridge.generate(
+                    messages = historyTurns,
+                    temperature = settings.temperature,
+                    maxTokens = settings.maxTokens
+                )
+            } else {
+                inferenceClient.chatCompletion(
+                    endpointUrl = runtimeState.endpointUrl,
+                    modelName = runtimeState.modelName,
+                    messages = historyTurns,
+                    temperature = settings.temperature,
+                    maxTokens = settings.maxTokens
+                )
+            }
 
             val replyContent = result.getOrElse { ex ->
-                "Local inference request failed: ${ex.message ?: "Unknown error"}\nVerify your local llama-server / Ollama endpoint in the Models tab."
+                "Local inference failed: ${ex.message ?: "Unknown error"}\nCheck the Models tab to reload your GGUF model or server."
             }
 
             val assistantMsg = ChatMessageEntity(
