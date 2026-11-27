@@ -9,6 +9,7 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLDecoder
+import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
@@ -16,9 +17,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Embedded loopback-only (127.0.0.1) HTTP/1.1 dev server for live on-device app preview.
- * Always binds sockets strictly on a background thread so it can never throw NetworkOnMainThreadException.
+ * Routes every project strictly by ID at /p/<projectId>/<path> so switching or creating
+ * projects can NEVER race or render a stale project's HTML.
  */
-class LocalPreviewServer {
+class LocalPreviewServer(private val workspaceRoot: File) {
     private val running = AtomicBoolean(false)
     private val starting = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
@@ -29,30 +31,17 @@ class LocalPreviewServer {
     var boundPort: Int = 0
         private set
 
-    @Volatile
-    var activeProjectDir: File? = null
-
-    @Volatile
-    var activeEntryPath: String? = null
-
     fun isRunning(): Boolean = running.get() && boundPort > 0
 
     fun getBaseUrl(): String = if (boundPort > 0) "http://127.0.0.1:$boundPort" else ""
 
-    fun getPreviewUrl(entryRelPath: String? = activeEntryPath, reloadNonce: Int = 0): String {
-        if (boundPort <= 0) return ""
-        val cleanEntry = entryRelPath?.trimStart('/').orEmpty()
-        return if (cleanEntry.isNotEmpty()) {
-            "http://127.0.0.1:$boundPort/$cleanEntry?v=$reloadNonce"
-        } else {
-            "http://127.0.0.1:$boundPort/?v=$reloadNonce"
-        }
+    fun getProjectPreviewUrl(projectId: String, entryRelPath: String?, reloadNonce: Int): String {
+        if (boundPort <= 0 || projectId.isBlank()) return ""
+        val encodedId = URLEncoder.encode(projectId, "UTF-8").replace("+", "%20")
+        val cleanEntry = entryRelPath?.trimStart('/').orEmpty().ifEmpty { "preview/index.html" }
+        return "http://127.0.0.1:$boundPort/p/$encodedId/$cleanEntry?v=$reloadNonce"
     }
 
-    /**
-     * Safe non-blocking starter safe to call from anywhere (including UI lifecycle).
-     * Performs all socket binding on a background daemon thread.
-     */
     fun startAsync(preferredPort: Int = 4173, onReady: ((String) -> Unit)? = null) {
         if (isRunning()) {
             onReady?.invoke(getBaseUrl())
@@ -62,9 +51,7 @@ class LocalPreviewServer {
         Thread {
             try {
                 val ok = startBlocking(preferredPort)
-                if (ok) {
-                    onReady?.invoke(getBaseUrl())
-                }
+                if (ok) onReady?.invoke(getBaseUrl())
             } catch (_: Throwable) {
                 // Never crash app if loopback socket binding is restricted
             } finally {
@@ -77,9 +64,6 @@ class LocalPreviewServer {
         }
     }
 
-    /**
-     * Blocking starter — call ONLY from a background IO thread.
-     */
     @Synchronized
     fun startBlocking(preferredPort: Int = 4173): Boolean {
         if (running.get() && serverSocket?.isClosed == false && boundPort > 0) return true
@@ -147,35 +131,41 @@ class LocalPreviewServer {
                 }
 
                 val rawTarget = parts[1].substringBefore('?').substringBefore('#')
-                val decodedPath = runCatching {
-                    URLDecoder.decode(rawTarget, "UTF-8")
-                }.getOrDefault(rawTarget)
+                val decodedPath = runCatching { URLDecoder.decode(rawTarget, "UTF-8") }.getOrDefault(rawTarget)
 
-                val rootDir = activeProjectDir
-                if (rootDir == null || !rootDir.exists() || !rootDir.isDirectory) {
+                // Expected format: /p/<projectId>/<relPath>
+                if (!decodedPath.startsWith("/p/")) {
                     sendText(
                         out,
                         200,
                         "OK",
                         "text/html; charset=utf-8",
-                        buildPlaceholderHtml("DEVX AI Preview", "Build or select a project to see your live app here.")
+                        buildPlaceholderHtml("DEVX Local Preview Server", "Running on http://127.0.0.1:$boundPort — open a project in Build Studio.")
                     )
                     return
                 }
 
-                val resolvedFile = resolveRequestedFile(rootDir, decodedPath)
+                val afterPrefix = decodedPath.removePrefix("/p/")
+                val slashIdx = afterPrefix.indexOf('/')
+                val projectId = (if (slashIdx >= 0) afterPrefix.substring(0, slashIdx) else afterPrefix)
+                    .replace(Regex("[^a-zA-Z0-9._-]"), "")
+                val relPath = if (slashIdx >= 0) afterPrefix.substring(slashIdx + 1) else ""
+
+                val projectDir = safeChild(workspaceRoot.canonicalFile, projectId)
+                if (projectDir == null || !projectDir.exists() || !projectDir.isDirectory) {
+                    sendText(out, 404, "Not Found", "text/plain; charset=utf-8", "Project not found: $projectId")
+                    return
+                }
+
+                val resolvedFile = resolveRequestedFile(projectDir, relPath)
                 if (resolvedFile == null) {
-                    if (decodedPath == "/" || decodedPath.isBlank()) {
-                        sendText(
-                            out,
-                            200,
-                            "OK",
-                            "text/html; charset=utf-8",
-                            buildPlaceholderHtml(rootDir.name, "No preview/index.html found yet. Tap Generate Preview.")
-                        )
-                    } else {
-                        sendText(out, 404, "Not Found", "text/plain; charset=utf-8", "404 Not Found: $decodedPath")
-                    }
+                    sendText(
+                        out,
+                        404,
+                        "Not Found",
+                        "text/html; charset=utf-8",
+                        buildPlaceholderHtml(projectId, "File not found: ${relPath.ifBlank { "preview/index.html" }}")
+                    )
                     return
                 }
 
@@ -199,19 +189,12 @@ class LocalPreviewServer {
         }
     }
 
-    private fun resolveRequestedFile(rootDir: File, decodedPath: String): File? {
-        val rootCanon = rootDir.canonicalFile
-        val cleanRel = decodedPath.trimStart('/')
+    private fun resolveRequestedFile(projectDir: File, relPath: String): File? {
+        val rootCanon = projectDir.canonicalFile
+        val cleanRel = relPath.trimStart('/')
 
         if (cleanRel.isEmpty()) {
-            val candidates = listOfNotNull(
-                activeEntryPath?.trimStart('/'),
-                "preview/index.html",
-                "dist/index.html",
-                "index.html",
-                "public/index.html",
-                "web/index.html"
-            )
+            val candidates = listOf("preview/index.html", "dist/index.html", "index.html", "public/index.html", "web/index.html")
             for (c in candidates) {
                 val f = safeChild(rootCanon, c)
                 if (f != null && f.exists() && f.isFile) return f
@@ -228,17 +211,15 @@ class LocalPreviewServer {
             }
         }
 
-        val entryParent = activeEntryPath?.substringBeforeLast('/', "")?.trimStart('/').orEmpty()
-        if (entryParent.isNotEmpty()) {
-            val nested = safeChild(rootCanon, "$entryParent/$cleanRel")
-            if (nested != null && nested.exists() && nested.isFile) return nested
-        }
+        // Also check inside preview/ subfolder for relative assets like /style.css
+        val inPreview = safeChild(rootCanon, "preview/$cleanRel")
+        if (inPreview != null && inPreview.exists() && inPreview.isFile) return inPreview
 
         return null
     }
 
     private fun safeChild(rootCanon: File, relPath: String): File? {
-        if (relPath.contains("..")) return null
+        if (relPath.isBlank() || relPath.contains("..")) return null
         return runCatching {
             val candidate = File(rootCanon, relPath).canonicalFile
             if (candidate.path == rootCanon.path || candidate.path.startsWith(rootCanon.path + File.separator)) {

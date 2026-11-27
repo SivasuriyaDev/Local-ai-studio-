@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowUp,
   Bot,
+  Brain,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -24,6 +25,7 @@ import {
   ShieldAlert,
   Smartphone,
   Sparkles,
+  Terminal,
   Trash2,
   Wrench,
   X,
@@ -134,6 +136,8 @@ export function ProjectsView({
   const [agentPrompt, setAgentPrompt] = useState('');
   const [activeRun, setActiveRun] = useState<AgentRun | null>(null);
   const [agentBusy, setAgentBusy] = useState(false);
+  const [thoughtExpanded, setThoughtExpanded] = useState(true);
+  const [stepsExpanded, setStepsExpanded] = useState(false);
 
   const activeTab = tabs.find((t) => t.path === activePath) ?? null;
   const activeProject = projects.find((p) => p.id === selectedProjectId) ?? null;
@@ -213,8 +217,13 @@ export function ProjectsView({
     }
   }, [agentRuns, activeRun]);
 
-  const openFile = async (relPath: string) => {
-    const existing = tabs.find((t) => t.path === relPath);
+  const openFile = async (relPath: string, overrideProjectId?: string) => {
+    const targetPid = overrideProjectId || selectedProjectId;
+    if (overrideProjectId && overrideProjectId !== selectedProjectId) {
+      onSelectProject(overrideProjectId);
+    }
+    const existing =
+      targetPid === selectedProjectId ? tabs.find((t) => t.path === relPath) : undefined;
     if (existing) {
       setActivePath(relPath);
       setStudioTab('code');
@@ -222,12 +231,13 @@ export function ProjectsView({
       return;
     }
     const data = await apiFetch<{ path: string; content: string }>(
-      `/api/projects/${encodeURIComponent(selectedProjectId)}/file?path=${encodeURIComponent(relPath)}`,
+      `/api/projects/${encodeURIComponent(targetPid)}/file?path=${encodeURIComponent(relPath)}`,
     );
-    setTabs((prev) => [
-      ...prev,
-      { path: data.path, content: data.content, savedContent: data.content },
-    ]);
+    setTabs((prev) => {
+      const next = targetPid === selectedProjectId ? prev : [];
+      if (next.some((t) => t.path === data.path)) return next;
+      return [...next, { path: data.path, content: data.content, savedContent: data.content }];
+    });
     setActivePath(data.path);
     setStudioTab('code');
     setEditorMode('code');
@@ -687,45 +697,177 @@ export function ProjectsView({
                   </div>
                 )}
 
-                {/* 10-Step Plan Timeline */}
-                <ol className="space-y-1.5">
-                  {activeRun.steps.map((step) => (
-                    <li
-                      key={step.index}
-                      className="rounded-xl border border-[#2E3033] bg-[#131314] p-2.5 text-xs"
+                {/* Expandable Thought Accordion (Google AI Studio Build style) */}
+                {activeRun.thoughtSummary && (
+                  <div className="rounded-xl border border-[#2E3033] bg-[#131314]">
+                    <button
+                      type="button"
+                      aria-expanded={thoughtExpanded}
+                      onClick={() => setThoughtExpanded((v) => !v)}
+                      className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs font-medium text-[#C4C7C5] hover:text-white"
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-medium text-[#E3E3E3]">
-                          {step.index}. {step.phase} · {step.role}
-                        </span>
-                        <span
-                          className={`font-mono text-[11px] ${
-                            step.status === 'completed'
-                              ? 'text-emerald-400'
-                              : step.status === 'awaiting_approval'
-                                ? 'text-amber-400'
-                                : step.status === 'failed'
-                                  ? 'text-red-400'
-                                  : 'text-[#757B82]'
-                          }`}
-                        >
-                          {step.status.replace('_', ' ')}
-                        </span>
-                      </div>
-                      <p className="mt-0.5 text-[#9AA0A6]">{step.title}</p>
-                      {step.output && (
-                        <p className="mt-1.5 rounded-lg bg-[#1E1F20] p-2 font-mono text-[11px] text-[#C4C7C5]">
-                          {step.output}
-                        </p>
+                      <span className="flex items-center gap-1.5">
+                        <Brain className="h-3.5 w-3.5 text-[#8AB4F8]" />
+                        <span>Thought</span>
+                      </span>
+                      {thoughtExpanded ? (
+                        <ChevronDown className="h-3.5 w-3.5 text-[#757B82]" />
+                      ) : (
+                        <ChevronRight className="h-3.5 w-3.5 text-[#757B82]" />
                       )}
-                    </li>
-                  ))}
-                </ol>
+                    </button>
+                    {thoughtExpanded && (
+                      <p className="border-t border-[#2E3033] px-3 py-2.5 text-[11.5px] leading-relaxed text-[#9AA0A6]">
+                        {activeRun.thoughtSummary}
+                      </p>
+                    )}
+                  </div>
+                )}
+
+                {/* Created / Edited Files List (clickable to jump to Code tab) */}
+                {activeRun.changedFiles && activeRun.changedFiles.length > 0 && (
+                  <div className="rounded-xl border border-[#2E3033] bg-[#131314] p-2.5">
+                    <div className="mb-2 flex items-center justify-between px-1 text-[11px] font-semibold text-[#E3E3E3]">
+                      <span className="flex items-center gap-1.5">
+                        <FileCode2 className="h-3.5 w-3.5 text-[#8AB4F8]" />
+                        <span>Files Created & Edited ({activeRun.changedFiles.length})</span>
+                      </span>
+                      <span className="font-mono text-[10px] text-[#757B82]">Click to view</span>
+                    </div>
+                    <ul className="space-y-1">
+                      {activeRun.changedFiles.map((file) => (
+                        <li key={file.path}>
+                          <button
+                            type="button"
+                            onClick={() => openFile(file.path, activeRun.projectId ?? undefined)}
+                            className="flex w-full items-center justify-between gap-2 rounded-lg border border-transparent bg-[#1E1F20] px-2.5 py-1.5 text-left text-[11.5px] transition-colors hover:border-[#3C4043] hover:bg-[#282A2C]"
+                          >
+                            <span className="flex min-w-0 items-center gap-1.5">
+                              <span
+                                className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-medium ${
+                                  file.action === 'created'
+                                    ? 'bg-emerald-500/15 text-emerald-300'
+                                    : 'bg-blue-500/15 text-[#8AB4F8]'
+                                }`}
+                              >
+                                {file.action === 'created' ? 'Created' : 'Edited'}
+                              </span>
+                              <span className="truncate font-mono text-[#E3E3E3]">{file.path}</span>
+                            </span>
+                            <span className="shrink-0 font-mono text-[10.5px] text-emerald-400">
+                              +{file.linesAdded}
+                            </span>
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {/* Executed Actions Feed */}
+                {activeRun.executions && activeRun.executions.length > 0 && (
+                  <div className="rounded-xl border border-[#2E3033] bg-[#131314] p-2.5">
+                    <div className="mb-2 flex items-center gap-1.5 px-1 text-[11px] font-semibold text-[#E3E3E3]">
+                      <Terminal className="h-3.5 w-3.5 text-[#8AB4F8]" />
+                      <span>Executions</span>
+                    </div>
+                    <ul className="space-y-1.5">
+                      {activeRun.executions.map((exec, idx) => (
+                        <li
+                          key={`${exec.title}-${idx}`}
+                          className="rounded-lg bg-[#1E1F20] px-2.5 py-2 text-[11.5px]"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-medium text-[#E3E3E3]">{exec.title}</span>
+                            {exec.status === 'error' ? (
+                              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-red-400" />
+                            ) : (
+                              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                            )}
+                          </div>
+                          <p className="mt-0.5 break-all font-mono text-[10.5px] text-[#9AA0A6]">
+                            {exec.detail}
+                          </p>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {/* Collapsible 10-Step Plan Timeline */}
+                <div className="rounded-xl border border-[#2E3033] bg-[#131314]">
+                  <button
+                    type="button"
+                    aria-expanded={stepsExpanded}
+                    onClick={() => setStepsExpanded((v) => !v)}
+                    className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs font-medium text-[#9AA0A6] hover:text-white"
+                  >
+                    <span>
+                      10-Step Agent Pipeline (
+                      {activeRun.steps.filter((s) => s.status === 'completed').length}/
+                      {activeRun.steps.length})
+                    </span>
+                    {stepsExpanded ? (
+                      <ChevronDown className="h-3.5 w-3.5" />
+                    ) : (
+                      <ChevronRight className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                  {stepsExpanded && (
+                    <ol className="space-y-1.5 border-t border-[#2E3033] p-2">
+                      {activeRun.steps.map((step) => (
+                        <li
+                          key={step.index}
+                          className="rounded-lg border border-[#2E3033] bg-[#18191B] p-2 text-xs"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-medium text-[#E3E3E3]">
+                              {step.index}. {step.phase} · {step.role}
+                            </span>
+                            <span
+                              className={`font-mono text-[11px] ${
+                                step.status === 'completed'
+                                  ? 'text-emerald-400'
+                                  : step.status === 'awaiting_approval'
+                                    ? 'text-amber-400'
+                                    : step.status === 'failed'
+                                      ? 'text-red-400'
+                                      : 'text-[#757B82]'
+                              }`}
+                            >
+                              {step.status.replace('_', ' ')}
+                            </span>
+                          </div>
+                          <p className="mt-0.5 text-[#9AA0A6]">{step.title}</p>
+                          {step.output && (
+                            <p className="mt-1.5 rounded-lg bg-[#1E1F20] p-2 font-mono text-[11px] text-[#C4C7C5]">
+                              {step.output}
+                            </p>
+                          )}
+                        </li>
+                      ))}
+                    </ol>
+                  )}
+                </div>
 
                 {activeRun.finalReport && (
-                  <div className="rounded-xl border border-[#2E3033] bg-[#1E1F20] p-3 text-xs text-[#E3E3E3] whitespace-pre-wrap">
+                  <div className="rounded-xl border border-[#2E3033] bg-[#1E1F20] p-3 text-xs text-[#E3E3E3]">
                     <p className="mb-1 font-semibold text-[#8AB4F8]">Build Summary</p>
-                    {activeRun.finalReport}
+                    <p className="whitespace-pre-wrap leading-relaxed">{activeRun.finalReport}</p>
+                    {activeRun.status === 'completed' && activeRun.projectId && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onSelectProject(activeRun.projectId!);
+                          loadPreview(activeRun.projectId!).catch(() => undefined);
+                          setStudioTab('preview');
+                        }}
+                        className="mt-2.5 inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-[#1A73E8] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#1B66C9]"
+                      >
+                        <Eye className="h-3.5 w-3.5" />
+                        <span>Open Live Preview ({activeRun.projectId})</span>
+                      </button>
+                    )}
                   </div>
                 )}
               </div>

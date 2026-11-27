@@ -71,6 +71,7 @@ db.exec(`
     status TEXT NOT NULL,
     steps_json TEXT NOT NULL,
     final_report TEXT,
+    meta_json TEXT,
     created_at TEXT NOT NULL
   );
 
@@ -88,6 +89,12 @@ db.exec(`
     value_json TEXT NOT NULL
   );
 `);
+
+try {
+  db.exec(`ALTER TABLE agent_runs ADD COLUMN meta_json TEXT`);
+} catch {
+  // Column already exists on upgraded databases.
+}
 
 const DEFAULT_PERMISSIONS: PermissionSettings = {
   offlineMode: false,
@@ -365,14 +372,38 @@ export function getFileVersionById(id: number): FileVersion | null {
 
 // --- Agent Runs ---
 
+function parseAgentMeta(raw: unknown): Pick<AgentRun, 'thoughtSummary' | 'changedFiles' | 'executions'> {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(String(raw)) as Pick<
+      AgentRun,
+      'thoughtSummary' | 'changedFiles' | 'executions'
+    >;
+    return {
+      thoughtSummary: parsed.thoughtSummary ?? null,
+      changedFiles: Array.isArray(parsed.changedFiles) ? parsed.changedFiles : undefined,
+      executions: Array.isArray(parsed.executions) ? parsed.executions : undefined,
+    };
+  } catch {
+    return {};
+  }
+}
+
 export function saveAgentRun(run: AgentRun): void {
+  const metaJson = JSON.stringify({
+    thoughtSummary: run.thoughtSummary ?? null,
+    changedFiles: run.changedFiles ?? [],
+    executions: run.executions ?? [],
+  });
   db.prepare(
-    `INSERT INTO agent_runs (id, prompt, project_id, intent, status, steps_json, final_report, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `INSERT INTO agent_runs (id, prompt, project_id, intent, status, steps_json, final_report, meta_json, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(id) DO UPDATE SET
+       project_id = excluded.project_id,
        status = excluded.status,
        steps_json = excluded.steps_json,
-       final_report = excluded.final_report`,
+       final_report = excluded.final_report,
+       meta_json = excluded.meta_json`,
   ).run(
     run.id,
     run.prompt,
@@ -381,6 +412,7 @@ export function saveAgentRun(run: AgentRun): void {
     run.status,
     JSON.stringify(run.steps),
     run.finalReport,
+    metaJson,
     run.createdAt,
   );
 }
@@ -388,7 +420,7 @@ export function saveAgentRun(run: AgentRun): void {
 export function listAgentRuns(limit = 20): AgentRun[] {
   const rows = db
     .prepare(
-      `SELECT id, prompt, project_id as projectId, intent, status, steps_json, final_report as finalReport, created_at as createdAt
+      `SELECT id, prompt, project_id as projectId, intent, status, steps_json, final_report as finalReport, meta_json as metaJson, created_at as createdAt
        FROM agent_runs ORDER BY created_at DESC LIMIT ?`,
     )
     .all(limit) as Array<Record<string, unknown>>;
@@ -401,6 +433,7 @@ export function listAgentRuns(limit = 20): AgentRun[] {
     status: r.status as AgentRun['status'],
     steps: JSON.parse(String(r.steps_json)),
     finalReport: r.finalReport ? String(r.finalReport) : null,
+    ...parseAgentMeta(r.metaJson),
     createdAt: String(r.createdAt),
   }));
 }
@@ -408,7 +441,7 @@ export function listAgentRuns(limit = 20): AgentRun[] {
 export function getAgentRunById(id: string): AgentRun | null {
   const r = db
     .prepare(
-      `SELECT id, prompt, project_id as projectId, intent, status, steps_json, final_report as finalReport, created_at as createdAt
+      `SELECT id, prompt, project_id as projectId, intent, status, steps_json, final_report as finalReport, meta_json as metaJson, created_at as createdAt
        FROM agent_runs WHERE id = ?`,
     )
     .get(id) as Record<string, unknown> | undefined;
@@ -421,6 +454,7 @@ export function getAgentRunById(id: string): AgentRun | null {
     status: r.status as AgentRun['status'],
     steps: JSON.parse(String(r.steps_json)),
     finalReport: r.finalReport ? String(r.finalReport) : null,
+    ...parseAgentMeta(r.metaJson),
     createdAt: String(r.createdAt),
   };
 }

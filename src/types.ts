@@ -283,6 +283,18 @@ export interface AgentStep {
   output?: string;
 }
 
+export interface AgentFileChange {
+  path: string;
+  action: 'created' | 'edited';
+  linesAdded: number;
+}
+
+export interface AgentExecutionItem {
+  title: string;
+  detail: string;
+  status: 'done' | 'running' | 'error';
+}
+
 export interface AgentRun {
   id: string;
   prompt: string;
@@ -291,6 +303,9 @@ export interface AgentRun {
   status: 'planning' | 'awaiting_approval' | 'running' | 'completed' | 'failed';
   steps: AgentStep[];
   finalReport: string | null;
+  thoughtSummary?: string | null;
+  changedFiles?: AgentFileChange[];
+  executions?: AgentExecutionItem[];
   createdAt: string;
 }
 

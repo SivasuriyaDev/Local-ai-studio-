@@ -80,7 +80,7 @@ private data class NavDestination(
 )
 
 class MainActivity : ComponentActivity() {
-    private val localPreviewServer = LocalPreviewServer()
+    private var localPreviewServer: LocalPreviewServer? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -96,8 +96,10 @@ class MainActivity : ComponentActivity() {
         val workspaceManager = WorkspaceManager(applicationContext, gitManager)
         val shellRunner = LocalShellRunner(gitManager)
 
-        // Start loopback HTTP preview server safely on a background thread (never on UI thread)
-        localPreviewServer.startAsync(4173)
+        val previewServer = LocalPreviewServer(workspaceManager.workspaceRoot).also {
+            localPreviewServer = it
+            it.startAsync(4173)
+        }
 
         setContent {
             DevxTheme {
@@ -106,7 +108,7 @@ class MainActivity : ComponentActivity() {
                     settingsStore = settingsStore,
                     llamaBridge = llamaBridge,
                     inferenceClient = inferenceClient,
-                    localPreviewServer = localPreviewServer,
+                    localPreviewServer = previewServer,
                     gitManager = gitManager,
                     authManager = authManager,
                     githubApi = githubApi,
@@ -119,7 +121,8 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        localPreviewServer.stop()
+        localPreviewServer?.stop()
+        localPreviewServer = null
         super.onDestroy()
     }
 }
@@ -341,6 +344,9 @@ private fun DevxAppRoot(
                 "studio" -> StudioScreen(
                     workspaceManager = workspaceManager,
                     localPreviewServer = localPreviewServer,
+                    llamaBridge = llamaBridge,
+                    inferenceClient = inferenceClient,
+                    runtimeState = runtimeState,
                     settings = settings,
                     activeTab = studioTab,
                     onChangeTab = { studioTab = it },

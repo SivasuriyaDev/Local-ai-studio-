@@ -259,44 +259,413 @@ export function buildProjectScaffoldFromPrompt(prompt: string): ScaffoldPlan {
     };
   }
 
-  const safePromptHtml = prompt.replace(/[<>&"]/g, '');
-  const baseFiles: Array<{ path: string; content: string }> = [
-    {
-      path: 'README.md',
-      content: `# ${slugBase}\n\nTarget: **${target}**\n\nPrompt: ${prompt}\n`,
-    },
-    {
-      path: 'index.html',
-      content: `<!doctype html>
+function detectAppDomain(prompt: string):
+  | 'calculator'
+  | 'expense'
+  | 'notes'
+  | 'timer'
+  | 'game'
+  | 'music'
+  | 'weather'
+  | 'tasks' {
+  const lower = prompt.toLowerCase();
+  if (/calc|calculator|math|scientific/.test(lower)) return 'calculator';
+  if (/expense|budget|money|wallet|finance|spend|salary|tracker/.test(lower)) return 'expense';
+  if (/note|journal|diary|memo|markdown/.test(lower)) return 'notes';
+  if (/timer|pomodoro|stopwatch|clock|alarm|countdown/.test(lower)) return 'timer';
+  if (/game|tic\s*tac|puzzle|arcade|snake|chess|quiz/.test(lower)) return 'game';
+  if (/music|audio|beat|drum|piano|synth|player|song/.test(lower)) return 'music';
+  if (/weather|forecast|climate|temp/.test(lower)) return 'weather';
+  return 'tasks';
+}
+
+function buildDomainPreviewHtml(slugBase: string, prompt: string, target: ProjectTarget): string {
+  const domain = detectAppDomain(prompt);
+  const safeTitle = slugBase.replace(/[<>&"]/g, '');
+  const safePrompt = prompt.replace(/[<>&"]/g, '');
+
+  if (domain === 'calculator') {
+    return `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>${slugBase}</title>
+  <title>${safeTitle} — Live Preview</title>
   <style>
     * { box-sizing: border-box; }
-    body { margin: 0; background: #131314; color: #e3e3e3; font-family: system-ui, -apple-system, sans-serif; padding: 24px; }
-    .wrap { max-width: 720px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
-    .card { background: #1e1f20; border: 1px solid #2e3033; border-radius: 16px; padding: 20px; }
-    h1 { margin: 0 0 6px; font-size: 20px; color: #fff; }
-    p { margin: 0; color: #9aa0a6; font-size: 14px; line-height: 1.5; }
-    .row { display: flex; gap: 8px; margin-top: 14px; }
+    body { margin: 0; background: #131314; color: #e3e3e3; font-family: system-ui, -apple-system, sans-serif; min-height: 100vh; display: flex; flex-direction: column; padding: 16px; }
+    .hdr { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
+    .hdr h1 { margin: 0; font-size: 15px; font-weight: 600; }
+    .tag { font-size: 11px; color: #8ab4f8; font-family: monospace; }
+    .screen { background: #1e1f20; border: 1px solid #2e3033; border-radius: 18px; padding: 18px; text-align: right; margin-bottom: 14px; }
+    .expr { min-height: 18px; font-size: 13px; color: #9aa0a6; font-family: monospace; }
+    .val { font-size: 38px; font-weight: 600; color: #fff; margin-top: 6px; word-break: break-all; }
+    .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; flex: 1; }
+    button { border: 1px solid #2e3033; border-radius: 14px; font-size: 19px; font-weight: 600; min-height: 54px; cursor: pointer; background: #1e1f20; color: #e3e3e3; }
+    button.op { background: #282a2c; color: #8ab4f8; }
+    button.eq { background: #1a73e8; color: #fff; border-color: #1a73e8; }
+    button.ac { background: #2c1f1f; color: #f28b82; }
+  </style>
+</head>
+<body>
+  <div class="hdr"><h1>${safeTitle}</h1><span class="tag">${target} · live</span></div>
+  <div class="screen"><div class="expr" id="expr"></div><div class="val" id="val">0</div></div>
+  <div class="grid" id="keys"></div>
+  <script>
+    const keys = ['AC','DEL','%','/','7','8','9','*','4','5','6','-','1','2','3','+','00','0','.','='];
+    let cur = '', lastExpr = '';
+    const valEl = document.getElementById('val');
+    const exprEl = document.getElementById('expr');
+    const grid = document.getElementById('keys');
+    function render() { valEl.textContent = cur || '0'; exprEl.textContent = lastExpr; }
+    keys.forEach((k) => {
+      const b = document.createElement('button');
+      b.textContent = k;
+      if (k === '=') b.className = 'eq';
+      else if (k === 'AC' || k === 'DEL') b.className = 'ac';
+      else if (['%','/','*','-','+'].includes(k)) b.className = 'op';
+      b.onclick = () => {
+        if (k === 'AC') { cur = ''; lastExpr = ''; }
+        else if (k === 'DEL') { cur = cur.slice(0, -1); }
+        else if (k === '=') {
+          try {
+            if (!/^[0-9+\\-*/.%()\\s]+$/.test(cur)) throw new Error('bad');
+            const res = Function('"use strict";return (' + cur + ')')();
+            lastExpr = cur + ' =';
+            cur = Number.isFinite(res) ? String(Number(res.toFixed(8))) : 'Error';
+          } catch { cur = 'Error'; }
+        } else {
+          if (cur === 'Error') cur = '';
+          cur += k;
+        }
+        render();
+      };
+      grid.appendChild(b);
+    });
+    render();
+  </script>
+</body>
+</html>`;
+  }
+
+  if (domain === 'expense') {
+    return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>${safeTitle} — Expense Tracker</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #131314; color: #e3e3e3; font-family: system-ui, -apple-system, sans-serif; padding: 16px; }
+    .hero { background: linear-gradient(135deg, #1a3a5c, #1e1f20); border: 1px solid #2e3033; border-radius: 18px; padding: 18px; margin-bottom: 14px; }
+    .label { font-size: 11px; color: #9aa0a6; text-transform: uppercase; letter-spacing: .06em; }
+    .total { font-size: 32px; font-weight: 700; color: #fff; margin: 4px 0 8px; }
+    .sub { font-size: 12px; color: #8ab4f8; }
+    .card { background: #1e1f20; border: 1px solid #2e3033; border-radius: 14px; padding: 12px; margin-bottom: 12px; display: flex; flex-direction: column; gap: 8px; }
+    .row { display: flex; gap: 8px; }
+    input, select { background: #131314; border: 1px solid #3c4043; border-radius: 10px; padding: 10px; color: #fff; font-size: 13px; width: 100%; }
+    button { background: #1a73e8; color: #fff; border: none; border-radius: 10px; padding: 10px 14px; font-weight: 600; font-size: 13px; cursor: pointer; }
+    ul { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 8px; }
+    li { background: #1e1f20; border: 1px solid #2e3033; border-radius: 12px; padding: 12px; display: flex; justify-content: space-between; align-items: center; }
+    .cat { font-size: 11px; color: #9aa0a6; margin-top: 2px; }
+    .amt { font-weight: 700; color: #f28b82; font-family: monospace; font-size: 14px; }
+  </style>
+</head>
+<body>
+  <div class="hero">
+    <div class="label">${safeTitle} · Monthly Spend</div>
+    <div class="total" id="total">₹0</div>
+    <div class="sub" id="count">3 expenses tracked · Material 3</div>
+  </div>
+  <div class="card">
+    <input id="title" placeholder="Expense title (e.g. Coffee, Metro)" />
+    <div class="row">
+      <input id="amount" type="number" min="1" placeholder="Amount (₹)" />
+      <select id="cat"><option>Food</option><option>Travel</option><option>Bills</option><option>Shopping</option></select>
+    </div>
+    <button id="addBtn">Add Expense</button>
+  </div>
+  <ul id="list"></ul>
+  <script>
+    const items = [
+      { title: 'Filter Coffee & Tiffin', cat: 'Food', amt: 140 },
+      { title: 'Metro Smart Card', cat: 'Travel', amt: 250 },
+      { title: 'Fiber Broadband', cat: 'Bills', amt: 799 },
+    ];
+    function render() {
+      const sum = items.reduce((a, b) => a + b.amt, 0);
+      document.getElementById('total').textContent = '₹' + sum.toLocaleString('en-IN');
+      document.getElementById('count').textContent = items.length + ' expenses tracked · Offline SQLite ready';
+      document.getElementById('list').innerHTML = items.map((it) =>
+        '<li><div><div>' + it.title + '</div><div class="cat">' + it.cat + '</div></div><div class="amt">-₹' + it.amt + '</div></li>'
+      ).join('');
+    }
+    document.getElementById('addBtn').onclick = () => {
+      const t = document.getElementById('title').value.trim();
+      const a = Number(document.getElementById('amount').value);
+      const c = document.getElementById('cat').value;
+      if (!t || !a || a <= 0) return;
+      items.unshift({ title: t.replace(/[<>&]/g, ''), cat: c, amt: a });
+      document.getElementById('title').value = '';
+      document.getElementById('amount').value = '';
+      render();
+    };
+    render();
+  </script>
+</body>
+</html>`;
+  }
+
+  if (domain === 'timer') {
+    return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>${safeTitle} — Focus Timer</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #131314; color: #e3e3e3; font-family: system-ui, sans-serif; min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 20px; gap: 18px; }
+    .ring { width: 220px; height: 220px; border-radius: 50%; border: 6px solid #1a73e8; background: #1e1f20; display: flex; flex-direction: column; align-items: center; justify-content: center; }
+    .time { font-size: 46px; font-weight: 700; font-family: monospace; color: #fff; }
+    .mode { font-size: 12px; color: #8ab4f8; margin-top: 4px; }
+    .row { display: flex; gap: 10px; }
+    button { background: #1e1f20; color: #e3e3e3; border: 1px solid #3c4043; border-radius: 12px; padding: 11px 18px; font-size: 13px; font-weight: 600; cursor: pointer; }
+    button.primary { background: #1a73e8; border-color: #1a73e8; color: #fff; }
+  </style>
+</head>
+<body>
+  <div style="font-size:15px;font-weight:600">${safeTitle}</div>
+  <div class="ring"><div class="time" id="t">25:00</div><div class="mode" id="m">Focus Session</div></div>
+  <div class="row">
+    <button class="primary" id="startBtn">Start</button>
+    <button id="resetBtn">Reset</button>
+    <button id="breakBtn">5m Break</button>
+  </div>
+  <script>
+    let sec = 1500, running = false, iv = null;
+    const t = document.getElementById('t'), m = document.getElementById('m'), s = document.getElementById('startBtn');
+    function draw() { t.textContent = String(Math.floor(sec/60)).padStart(2,'0') + ':' + String(sec%60).padStart(2,'0'); }
+    s.onclick = () => {
+      running = !running; s.textContent = running ? 'Pause' : 'Start';
+      if (running) iv = setInterval(() => { if (sec > 0) { sec--; draw(); } }, 1000);
+      else clearInterval(iv);
+    };
+    document.getElementById('resetBtn').onclick = () => { clearInterval(iv); running = false; s.textContent = 'Start'; sec = 1500; m.textContent = 'Focus Session'; draw(); };
+    document.getElementById('breakBtn').onclick = () => { clearInterval(iv); running = false; s.textContent = 'Start'; sec = 300; m.textContent = 'Short Break'; draw(); };
+    draw();
+  </script>
+</body>
+</html>`;
+  }
+
+  if (domain === 'notes') {
+    return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>${safeTitle} — Notes</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #131314; color: #e3e3e3; font-family: system-ui, sans-serif; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+    h1 { margin: 0; font-size: 17px; }
+    .card { background: #1e1f20; border: 1px solid #2e3033; border-radius: 14px; padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+    input, textarea { background: #131314; border: 1px solid #3c4043; border-radius: 10px; padding: 10px; color: #fff; font-size: 13px; width: 100%; font-family: inherit; }
+    button { background: #1a73e8; color: #fff; border: none; border-radius: 10px; padding: 10px; font-weight: 600; cursor: pointer; }
+    .note { background: #1e1f20; border: 1px solid #2e3033; border-radius: 12px; padding: 12px; }
+    .note h3 { margin: 0 0 4px; font-size: 14px; color: #8ab4f8; }
+    .note p { margin: 0; font-size: 12.5px; color: #c4c7c5; line-height: 1.5; }
+  </style>
+</head>
+<body>
+  <h1>${safeTitle}</h1>
+  <div class="card">
+    <input id="nt" placeholder="Note title" />
+    <textarea id="nb" rows="3" placeholder="Write your note..."></textarea>
+    <button id="saveBtn">Save Note</button>
+  </div>
+  <div id="notes" style="display:flex;flex-direction:column;gap:8px"></div>
+  <script>
+    const notes = [{ title: 'Quick Idea', body: 'Offline-first notes built with DEVX AI Studio.' }];
+    function render() {
+      document.getElementById('notes').innerHTML = notes.map((n) => '<div class="note"><h3>' + n.title + '</h3><p>' + n.body + '</p></div>').join('');
+    }
+    document.getElementById('saveBtn').onclick = () => {
+      const t = document.getElementById('nt').value.trim(), b = document.getElementById('nb').value.trim();
+      if (!t && !b) return;
+      notes.unshift({ title: (t || 'Untitled').replace(/[<>&]/g,''), body: b.replace(/[<>&]/g,'') });
+      document.getElementById('nt').value = ''; document.getElementById('nb').value = ''; render();
+    };
+    render();
+  </script>
+</body>
+</html>`;
+  }
+
+  if (domain === 'game') {
+    return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>${safeTitle} — Interactive Game</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #131314; color: #e3e3e3; font-family: system-ui, sans-serif; min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; padding: 16px; }
+    .board { display: grid; grid-template-columns: repeat(3, 88px); gap: 8px; }
+    .cell { width: 88px; height: 88px; border-radius: 14px; border: 1px solid #3c4043; background: #1e1f20; color: #8ab4f8; font-size: 36px; font-weight: 700; cursor: pointer; }
+    .cell.o { color: #81c995; }
+    button.reset { background: #1a73e8; color: #fff; border: none; border-radius: 10px; padding: 10px 18px; font-weight: 600; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <div style="font-size:16px;font-weight:700">${safeTitle}</div>
+  <div id="status" style="font-size:13px;color:#9aa0a6">Turn: Player X</div>
+  <div class="board" id="board"></div>
+  <button class="reset" id="resetBtn">New Match</button>
+  <script>
+    let b = Array(9).fill(''), turn = 'X', done = false;
+    const wins = [[0,1,2],[3,4,5],[6,7,8],[0,3,6],[1,4,7],[2,5,8],[0,4,8],[2,4,6]];
+    function check() {
+      for (const [x,y,z] of wins) if (b[x] && b[x] === b[y] && b[x] === b[z]) return b[x];
+      return b.every(Boolean) ? 'Draw' : null;
+    }
+    function render() {
+      const el = document.getElementById('board'); el.innerHTML = '';
+      b.forEach((v, i) => {
+        const c = document.createElement('button'); c.className = 'cell' + (v === 'O' ? ' o' : ''); c.textContent = v;
+        c.onclick = () => {
+          if (done || b[i]) return;
+          b[i] = turn; const w = check();
+          if (w) { done = true; document.getElementById('status').textContent = w === 'Draw' ? 'Match Draw!' : 'Winner: Player ' + w; }
+          else { turn = turn === 'X' ? 'O' : 'X'; document.getElementById('status').textContent = 'Turn: Player ' + turn; }
+          render();
+        };
+        el.appendChild(c);
+      });
+    }
+    document.getElementById('resetBtn').onclick = () => { b = Array(9).fill(''); turn = 'X'; done = false; document.getElementById('status').textContent = 'Turn: Player X'; render(); };
+    render();
+  </script>
+</body>
+</html>`;
+  }
+
+  if (domain === 'music') {
+    return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>${safeTitle} — Synth Pad</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #131314; color: #e3e3e3; font-family: system-ui, sans-serif; padding: 18px; display: flex; flex-direction: column; gap: 14px; }
+    .pads { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+    .pad { min-height: 82px; border-radius: 16px; border: 1px solid #2e3033; background: #1e1f20; color: #fff; font-weight: 700; font-size: 14px; cursor: pointer; }
+    .pad:active { background: #1a73e8; }
+  </style>
+</head>
+<body>
+  <div style="font-size:16px;font-weight:700">${safeTitle}</div>
+  <div id="info" style="font-size:12px;color:#8ab4f8">Tap any pad to play WebAudio tone</div>
+  <div class="pads" id="pads"></div>
+  <script>
+    const notes = [['C4',261.6],['D4',293.7],['E4',329.6],['F4',349.2],['G4',392.0],['A4',440.0],['B4',493.9],['C5',523.3],['E5',659.3]];
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    let ctx = null;
+    notes.forEach(([name, freq]) => {
+      const b = document.createElement('button'); b.className = 'pad'; b.textContent = name;
+      b.onclick = () => {
+        if (!ctx && AudioCtx) ctx = new AudioCtx();
+        if (ctx) {
+          const osc = ctx.createOscillator(), g = ctx.createGain();
+          osc.type = 'triangle'; osc.frequency.value = freq; g.gain.setValueAtTime(0.18, ctx.currentTime);
+          g.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.35);
+          osc.connect(g); g.connect(ctx.destination); osc.start(); osc.stop(ctx.currentTime + 0.35);
+        }
+        document.getElementById('info').textContent = 'Played ' + name + ' (' + freq + ' Hz)';
+      };
+      document.getElementById('pads').appendChild(b);
+    });
+  </script>
+</body>
+</html>`;
+  }
+
+  if (domain === 'weather') {
+    return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>${safeTitle} — Weather</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #131314; color: #e3e3e3; font-family: system-ui, sans-serif; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+    .hero { background: linear-gradient(135deg, #1b3b6f, #1e1f20); border-radius: 18px; padding: 18px; border: 1px solid #2e3033; }
+    .temp { font-size: 46px; font-weight: 700; color: #fff; }
+    .cities { display: flex; gap: 8px; flex-wrap: wrap; }
+    button { background: #1e1f20; color: #e3e3e3; border: 1px solid #3c4043; border-radius: 10px; padding: 8px 12px; font-size: 12px; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <div class="cities" id="cities"></div>
+  <div class="hero">
+    <div id="city" style="font-size:14px;color:#8ab4f8">Chennai</div>
+    <div class="temp" id="temp">31°C</div>
+    <div id="cond" style="font-size:13px;color:#c4c7c5">Coastal Breeze · Humidity 68%</div>
+  </div>
+  <script>
+    const data = [
+      ['Chennai','31°C','Coastal Breeze · Humidity 68%'],
+      ['Bengaluru','25°C','Partly Cloudy · Humidity 54%'],
+      ['Coimbatore','28°C','Clear Sky · Humidity 50%'],
+      ['Madurai','33°C','Sunny · Humidity 45%'],
+    ];
+    data.forEach(([c,t,d]) => {
+      const b = document.createElement('button'); b.textContent = c;
+      b.onclick = () => { document.getElementById('city').textContent = c; document.getElementById('temp').textContent = t; document.getElementById('cond').textContent = d; };
+      document.getElementById('cities').appendChild(b);
+    });
+  </script>
+</body>
+</html>`;
+  }
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>${safeTitle} — Live Preview</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #131314; color: #e3e3e3; font-family: system-ui, -apple-system, sans-serif; padding: 18px; }
+    .wrap { max-width: 720px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+    .card { background: #1e1f20; border: 1px solid #2e3033; border-radius: 16px; padding: 16px; }
+    h1 { margin: 0 0 6px; font-size: 18px; color: #fff; }
+    p { margin: 0; color: #9aa0a6; font-size: 13px; line-height: 1.5; }
+    .row { display: flex; gap: 8px; margin-top: 12px; }
     input { flex: 1; background: #131314; border: 1px solid #3c4043; border-radius: 10px; padding: 10px 12px; color: #fff; font-size: 13px; }
-    button { background: #1a73e8; color: #fff; border: none; padding: 10px 16px; border-radius: 10px; font-size: 13px; font-weight: 500; cursor: pointer; }
+    button { background: #1a73e8; color: #fff; border: none; padding: 10px 14px; border-radius: 10px; font-size: 13px; font-weight: 600; cursor: pointer; }
     ul { list-style: none; padding: 0; margin: 12px 0 0; display: flex; flex-direction: column; gap: 8px; }
-    li { background: #131314; border: 1px solid #2e3033; border-radius: 10px; padding: 10px 12px; font-size: 13px; display: flex; justify-content: space-between; }
+    li { background: #131314; border: 1px solid #2e3033; border-radius: 10px; padding: 10px 12px; font-size: 13px; display: flex; justify-content: space-between; align-items: center; cursor: pointer; }
+    li.done span:first-child { text-decoration: line-through; color: #757b82; }
   </style>
 </head>
 <body>
   <div class="wrap">
     <div class="card">
-      <h1>${slugBase}</h1>
-      <p>${safePromptHtml || 'Generated live by DEVX AI Studio'}</p>
-      <p style="margin-top:8px;font-family:monospace;font-size:12px;color:#8ab4f8">Target: ${target} · Live Interactive Preview</p>
+      <h1>${safeTitle}</h1>
+      <p>${safePrompt || 'Generated live by DEVX AI Studio'}</p>
+      <p style="margin-top:8px;font-family:monospace;font-size:11px;color:#8ab4f8">Target: ${target} · Live Local Preview</p>
     </div>
     <div class="card">
       <div class="row">
-        <input id="itemInput" placeholder="Add an entry or test interaction..." />
+        <input id="itemInput" placeholder="Add a task or item..." />
         <button id="addBtn">Add</button>
       </div>
       <ul id="list"></ul>
@@ -305,21 +674,43 @@ export function buildProjectScaffoldFromPrompt(prompt: string): ScaffoldPlan {
   <script>
     const list = document.getElementById('list');
     const inp = document.getElementById('itemInput');
-    const items = ['Initial module verified locally'];
+    const items = [
+      { text: 'Core UI scaffold ready', done: true },
+      { text: 'Test interactive state locally', done: false },
+    ];
     function render() {
-      list.innerHTML = items.map((t, i) => '<li><span>' + t + '</span><span style="color:#8ab4f8;font-family:monospace">#' + (i + 1) + '</span></li>').join('');
+      list.innerHTML = '';
+      items.forEach((it, i) => {
+        const li = document.createElement('li');
+        if (it.done) li.className = 'done';
+        li.innerHTML = '<span>' + it.text + '</span><span style="color:#8ab4f8;font-family:monospace">' + (it.done ? 'Done' : 'Open') + '</span>';
+        li.onclick = () => { items[i].done = !items[i].done; render(); };
+        list.appendChild(li);
+      });
     }
     document.getElementById('addBtn').onclick = () => {
       const v = inp.value.trim();
       if (!v) return;
-      items.unshift(v.replace(/[<>&]/g, ''));
+      items.unshift({ text: v.replace(/[<>&]/g, ''), done: false });
       inp.value = '';
       render();
     };
     render();
   </script>
 </body>
-</html>`,
+</html>`;
+}
+
+  const safePromptHtml = prompt.replace(/[<>&"]/g, '');
+  const previewPath = target === 'android' ? 'preview/index.html' : 'index.html';
+  const baseFiles: Array<{ path: string; content: string }> = [
+    {
+      path: 'README.md',
+      content: `# ${slugBase}\n\nTarget: **${target}**\n\nPrompt: ${prompt}\n`,
+    },
+    {
+      path: previewPath,
+      content: buildDomainPreviewHtml(slugBase, prompt, target),
     },
     {
       path: 'src/app.ts',
@@ -480,7 +871,7 @@ export function createAutonomousAgentPlan(
     return { intent: 'git_command', steps };
   }
 
-  const isScaffold = /\b(create|build|generate|scaffold|make)\b.*\b(app|application|website|project|editor|tool|service)\b/i.test(
+  const isScaffold = /\b(create|build|generate|scaffold|make)\b.*\b(app|application|website|project|editor|tool|service|calculator|tracker|timer|pomodoro|notes|game|weather|music|synth|todo|list)\b/i.test(
     prompt,
   );
 

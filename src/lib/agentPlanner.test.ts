@@ -37,3 +37,21 @@ test('createAutonomousAgentPlan produces all 10 structured multi-agent steps', (
   assert.equal(plan.steps[9].phase, 'Report');
   assert.equal(plan.steps[4].requiresPermission, true);
 });
+
+test('buildProjectScaffoldFromPrompt builds domain-matched Expense Tracker preview', () => {
+  const plan = buildProjectScaffoldFromPrompt('Create an Android expense tracker app with Material 3.');
+  assert.equal(plan.target, 'android');
+  const preview = plan.files.find((f) => f.path === 'preview/index.html');
+  assert.ok(preview, 'Android expense tracker should include preview/index.html');
+  assert.ok(preview.content.includes('Add Expense'));
+  assert.ok(preview.content.includes('Monthly Spend'));
+});
+
+test('buildProjectScaffoldFromPrompt builds domain-matched Calculator preview', () => {
+  const plan = buildProjectScaffoldFromPrompt('Build a calculator web app');
+  assert.equal(plan.target, 'web');
+  const preview = plan.files.find((f) => f.path === 'index.html');
+  assert.ok(preview, 'Calculator web app should include index.html');
+  assert.ok(preview.content.includes("'AC','DEL'"));
+});
+
