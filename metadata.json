@@ -1,0 +1,6 @@
+{
+  "name": "DEVX AI",
+  "description": "Autonomous Local AI Assistant and Software Development Agent for Android with offline GGUF inference, real Git and GitHub integration, multi-agent engineering workspace, and local SQLite RAG memory.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
