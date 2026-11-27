@@ -219,6 +219,7 @@ fun GitHubScreen(
             // Android Keystore GitHub Account Card
             item {
                 Card(colors = devxCardColors(), border = devxCardBorder(), shape = DevxCardShape) {
+                    val profile = userProfile
                     Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -229,13 +230,13 @@ fun GitHubScreen(
                                 Icon(Icons.Filled.Key, contentDescription = null, tint = DevxColors.AccentBlueLight, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(8.dp))
                                 Text(
-                                    if (userProfile != null) "GitHub: @${userProfile!!.login}" else "GitHub Keystore Authentication",
+                                    if (profile != null) "GitHub: @${profile.login}" else "GitHub Keystore Authentication",
                                     color = DevxColors.TextPrimary,
                                     fontSize = 14.sp,
                                     fontWeight = FontWeight.SemiBold
                                 )
                             }
-                            if (userProfile != null) {
+                            if (profile != null) {
                                 IconButton(onClick = {
                                     runCatching { authManager.logout() }
                                     userProfile = null
@@ -248,7 +249,7 @@ fun GitHubScreen(
                             }
                         }
 
-                        if (userProfile == null) {
+                        if (profile == null) {
                             Text(
                                 "Store a GitHub Personal Access Token (PAT) securely in Android Keystore (AES-256-GCM) for private repo clone & push. Tokens are never logged or sent to AI.",
                                 color = DevxColors.TextSecondary,
@@ -271,12 +272,12 @@ fun GitHubScreen(
                                         if (token.isNotEmpty() && !settings.offlineMode) {
                                             scope.launch {
                                                 isBusy = true
-                                                apiClient.verifyUser(token).onSuccess { profile ->
+                                                apiClient.verifyUser(token).onSuccess { verified ->
                                                     runCatching { authManager.saveAccessToken(token) }
-                                                    userProfile = profile
+                                                    userProfile = verified
                                                     patInput = ""
-                                                    statusMsg = "Connected @${profile.login} securely via Android Keystore"
-                                                    onAudit("github_auth", "github", "Authenticated @${profile.login}", "ok")
+                                                    statusMsg = "Connected @${verified.login} securely via Android Keystore"
+                                                    onAudit("github_auth", "github", "Authenticated @${verified.login}", "ok")
                                                     apiClient.listPersonalRepos(token).onSuccess { repos = it }
                                                 }.onFailure { ex ->
                                                     statusMsg = ex.message ?: "Token verification failed"
@@ -294,7 +295,7 @@ fun GitHubScreen(
                             }
                         } else {
                             Text(
-                                "${userProfile!!.name} · ${userProfile!!.publicRepos} public repos · Token encrypted in Android Keystore",
+                                "${profile.name} · ${profile.publicRepos} public repos · Token encrypted in Android Keystore",
                                 color = DevxColors.Success,
                                 fontSize = 11.sp
                             )

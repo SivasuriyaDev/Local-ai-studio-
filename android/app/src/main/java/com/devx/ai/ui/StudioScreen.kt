@@ -136,7 +136,8 @@ fun StudioScreen(
         previewVersion++
         val wf = workspaceManager.readFile(projId, ".github/workflows/build-android-apk.yml")
         workflowYaml = wf
-        if (selectedFilePath == null || selectedFilePath !in files) {
+        val currentPath = selectedFilePath
+        if (currentPath == null || currentPath !in files) {
             val defaultFile = files.firstOrNull { it == "preview/index.html" }
                 ?: files.firstOrNull { it.endsWith(".kt") }
                 ?: files.firstOrNull()
@@ -566,10 +567,11 @@ fun StudioScreen(
                             IconButton(onClick = { refreshProjectWorkspace(selectedProjectId) }) {
                                 Icon(Icons.Filled.Refresh, contentDescription = "Reload", tint = DevxColors.AccentBlueLight)
                             }
-                            if (previewEntryPath != null) {
+                            val entryPath = previewEntryPath
+                            if (entryPath != null) {
                                 TextButton(onClick = {
-                                    selectedFilePath = previewEntryPath
-                                    editorContent = workspaceManager.readFile(selectedProjectId, previewEntryPath!!)
+                                    selectedFilePath = entryPath
+                                    editorContent = workspaceManager.readFile(selectedProjectId, entryPath)
                                     editorDirty = false
                                     activeTab = "code"
                                 }) {
@@ -718,14 +720,15 @@ fun StudioScreen(
                     }
 
                     // Active File Toolbar + Editor
-                    if (selectedFilePath != null) {
+                    val activeFile = selectedFilePath
+                    if (activeFile != null) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Text(
-                                text = selectedFilePath + (if (editorDirty) " *" else ""),
+                                text = activeFile + (if (editorDirty) " *" else ""),
                                 color = DevxColors.TextSecondary,
                                 fontSize = 11.sp,
                                 fontFamily = FontFamily.Monospace,
@@ -1008,8 +1011,9 @@ fun StudioScreen(
     }
 
     // Delete File Confirmation Dialog
-    if (pendingDeleteFile != null) {
-        val target = pendingDeleteFile!!
+    val deleteTarget = pendingDeleteFile
+    if (deleteTarget != null) {
+        val target = deleteTarget
         AlertDialog(
             onDismissRequest = { pendingDeleteFile = null },
             containerColor = DevxColors.BgSurface,

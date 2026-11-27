@@ -475,8 +475,9 @@ private fun TerminalSection(
         }
     }
 
-    if (pendingDestructive != null) {
-        val cmd = pendingDestructive!!
+    val destructiveCmd = pendingDestructive
+    if (destructiveCmd != null) {
+        val cmd = destructiveCmd
         AlertDialog(
             onDismissRequest = { pendingDestructive = null },
             containerColor = DevxColors.BgSurface,

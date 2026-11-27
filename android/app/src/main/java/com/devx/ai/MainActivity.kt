@@ -296,7 +296,7 @@ private fun DevxAppRoot(
                     projects = projects,
                     onSelectProject = { selectedProjectId = it },
                     onProjectsChanged = { refreshProjects() },
-                    onAudit = ::recordAudit
+                    onAudit = { a, c, d, o -> recordAudit(a, c, d, o) }
                 )
 
                 "chat" -> ChatScreen(
@@ -305,7 +305,7 @@ private fun DevxAppRoot(
                     runtimeState = runtimeState,
                     settings = settings,
                     onOpenModels = { activeNav = "models" },
-                    onAudit = ::recordAudit
+                    onAudit = { a, c, d, o -> recordAudit(a, c, d, o) }
                 )
 
                 "github" -> GitHubScreen(
@@ -317,7 +317,7 @@ private fun DevxAppRoot(
                     selectedProjectId = selectedProjectId,
                     onSelectProject = { selectedProjectId = it },
                     onProjectsChanged = { refreshProjects() },
-                    onAudit = ::recordAudit
+                    onAudit = { a, c, d, o -> recordAudit(a, c, d, o) }
                 )
 
                 "models" -> ModelsScreen(
@@ -330,7 +330,7 @@ private fun DevxAppRoot(
                         settingsStore.save(updated)
                     },
                     onUpdateRuntime = { runtimeState = it },
-                    onAudit = ::recordAudit
+                    onAudit = { a, c, d, o -> recordAudit(a, c, d, o) }
                 )
 
                 "more" -> MoreToolsScreen(
@@ -344,7 +344,7 @@ private fun DevxAppRoot(
                         settings = updated
                         settingsStore.save(updated)
                     },
-                    onAudit = ::recordAudit
+                    onAudit = { a, c, d, o -> recordAudit(a, c, d, o) }
                 )
             }
         }

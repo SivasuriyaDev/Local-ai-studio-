@@ -28,6 +28,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
+import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -459,8 +460,9 @@ fun ModelsScreen(
     }
 
     // Download Permission Dialog
-    if (pendingDownload != null) {
-        val target = pendingDownload!!
+    val downloadTarget = pendingDownload
+    if (downloadTarget != null) {
+        val target = downloadTarget
         AlertDialog(
             onDismissRequest = { pendingDownload = null },
             containerColor = DevxColors.BgSurface,
