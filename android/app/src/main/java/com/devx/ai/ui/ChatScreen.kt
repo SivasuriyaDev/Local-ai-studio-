@@ -31,6 +31,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -81,6 +82,7 @@ fun ChatScreen(
     runtimeState: ActiveRuntimeState,
     settings: DevxSettings,
     onOpenModels: () -> Unit,
+    onPreviewHtml: (String) -> Unit,
     onAudit: (action: String, category: String, detail: String, outcome: String) -> Unit
 ) {
     val context = LocalContext.current
@@ -518,6 +520,21 @@ fun ChatScreen(
                                     fontFamily = FontFamily.Monospace
                                 )
                             }
+                            if (!isUser) {
+                                val extractedHtml = remember(msg.content) { extractPreviewableHtml(msg.content) }
+                                if (extractedHtml != null) {
+                                    Button(
+                                        onClick = { onPreviewHtml(extractedHtml) },
+                                        colors = ButtonDefaults.buttonColors(containerColor = DevxColors.AccentBlue),
+                                        shape = DevxButtonShape,
+                                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+                                    ) {
+                                        Icon(Icons.Filled.Visibility, contentDescription = null, modifier = Modifier.size(15.dp))
+                                        Spacer(Modifier.width(6.dp))
+                                        Text("Run Live Preview on Local Server", fontSize = 12.sp)
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -584,4 +601,19 @@ fun ChatScreen(
             }
         }
     }
+}
+
+private fun extractPreviewableHtml(markdown: String): String? {
+    val fencedRegex = Regex("```(?:html|htm)\\s*([\\s\\S]*?)```", RegexOption.IGNORE_CASE)
+    val fenced = fencedRegex.find(markdown)?.groupValues?.getOrNull(1)?.trim()
+    if (!fenced.isNullOrBlank() && (fenced.contains("<html", ignoreCase = true) || fenced.contains("<body", ignoreCase = true) || fenced.contains("<div", ignoreCase = true))) {
+        return fenced
+    }
+    val lower = markdown.lowercase()
+    val startIdx = lower.indexOf("<!doctype html").takeIf { it >= 0 } ?: lower.indexOf("<html")
+    val endIdx = lower.lastIndexOf("</html>")
+    if (startIdx >= 0 && endIdx > startIdx) {
+        return markdown.substring(startIdx, endIdx + 7).trim()
+    }
+    return null
 }

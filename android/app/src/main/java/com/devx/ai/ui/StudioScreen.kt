@@ -1,6 +1,11 @@
 package com.devx.ai.ui
 
 import android.annotation.SuppressLint
+import android.content.Intent
+import android.net.Uri
+import android.webkit.ConsoleMessage
+import android.webkit.WebChromeClient
+import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.background
@@ -34,10 +39,12 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.InsertDriveFile
+import androidx.compose.material.icons.filled.OpenInBrowser
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
@@ -65,7 +72,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -75,6 +84,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.devx.ai.data.DevxSettings
+import com.devx.ai.preview.LocalPreviewServer
 import com.devx.ai.workflow.AndroidWorkflowGenerator
 import com.devx.ai.workspace.AgentExecutionPlan
 import com.devx.ai.workspace.WorkspaceManager
@@ -84,17 +94,20 @@ import kotlinx.coroutines.launch
 @Composable
 fun StudioScreen(
     workspaceManager: WorkspaceManager,
+    localPreviewServer: LocalPreviewServer,
     settings: DevxSettings,
+    activeTab: String,
+    onChangeTab: (String) -> Unit,
     selectedProjectId: String,
     projects: List<WorkspaceProject>,
     onSelectProject: (String) -> Unit,
     onProjectsChanged: () -> Unit,
     onAudit: (action: String, category: String, detail: String, outcome: String) -> Unit
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
 
-    var activeTab by remember { mutableStateOf("builder") } // builder | preview | code | apk
     var projectDropdownOpen by remember { mutableStateOf(false) }
     var showNewProjectDialog by remember { mutableStateOf(false) }
     var newProjectName by remember { mutableStateOf("") }
@@ -106,10 +119,13 @@ fun StudioScreen(
     var isBuilding by remember { mutableStateOf(false) }
     var statusBanner by remember { mutableStateOf<String?>(null) }
 
-    // Preview state
+    // Local Server Preview state
     var previewVersion by remember { mutableIntStateOf(0) }
     var previewEntryPath by remember { mutableStateOf<String?>(null) }
     var previewHtml by remember { mutableStateOf("") }
+    var previewServerUrl by remember { mutableStateOf("") }
+    var showConsole by remember { mutableStateOf(false) }
+    var consoleLogs by remember { mutableStateOf<List<String>>(emptyList()) }
 
     // Code editor state
     var projectFiles by remember { mutableStateOf<List<String>>(emptyList()) }
@@ -133,7 +149,21 @@ fun StudioScreen(
         val (entry, html) = workspaceManager.findPreviewHtml(projId)
         previewEntryPath = entry
         previewHtml = html
-        previewVersion++
+
+        // Bind embedded loopback HTTP dev server directly to this project folder
+        if (!localPreviewServer.isRunning()) {
+            localPreviewServer.start(4173)
+        }
+        localPreviewServer.activeProjectDir = dir
+        localPreviewServer.activeEntryPath = entry
+        val nextVersion = previewVersion + 1
+        previewVersion = nextVersion
+        previewServerUrl = if (localPreviewServer.isRunning()) {
+            localPreviewServer.getPreviewUrl(entry, nextVersion)
+        } else {
+            ""
+        }
+
         val wf = workspaceManager.readFile(projId, ".github/workflows/build-android-apk.yml")
         workflowYaml = wf
         val currentPath = selectedFilePath
@@ -147,7 +177,7 @@ fun StudioScreen(
         }
     }
 
-    LaunchedEffect(selectedProjectId, projects.size) {
+    LaunchedEffect(selectedProjectId, projects.size, activeTab) {
         refreshProjectWorkspace(selectedProjectId)
     }
 
@@ -259,7 +289,7 @@ fun StudioScreen(
                             .clip(RoundedCornerShape(8.dp))
                             .background(if (selected) DevxColors.BgElevated else Color.Transparent)
                             .clickable {
-                                activeTab = id
+                                onChangeTab(id)
                                 if (id == "preview" || id == "apk") refreshProjectWorkspace(selectedProjectId)
                             }
                             .padding(vertical = 8.dp),
@@ -431,7 +461,7 @@ fun StudioScreen(
                                         }
                                         if (!plan.awaitingApproval) {
                                             Button(
-                                                onClick = { activeTab = "preview" },
+                                                onClick = { onChangeTab("preview") },
                                                 colors = ButtonDefaults.buttonColors(containerColor = DevxColors.AccentBlue),
                                                 shape = DevxButtonShape,
                                                 contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
@@ -470,7 +500,7 @@ fun StudioScreen(
                                                                 refreshProjectWorkspace(done.projectId)
                                                                 statusBanner = done.summary
                                                                 onAudit("agent_build", "agent", "Built ${done.projectId} via autonomous agent", "ok")
-                                                                activeTab = "preview"
+                                                                onChangeTab("preview")
                                                             }
                                                         },
                                                         enabled = !isBuilding,
@@ -542,51 +572,134 @@ fun StudioScreen(
 
             "preview" -> {
                 Column(modifier = Modifier.fillMaxSize()) {
-                    Row(
+                    // Local Dev Server Browser Bar (http://127.0.0.1:4173/...)
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
                             .background(DevxColors.BgSurface)
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = previewEntryPath ?: "No preview/index.html found",
-                                color = DevxColors.TextPrimary,
-                                fontSize = 12.sp,
-                                fontFamily = FontFamily.Monospace
-                            )
-                            Text(
-                                "Interactive on-device WebView preview",
-                                color = DevxColors.TextSecondary,
-                                fontSize = 11.sp
-                            )
-                        }
-                        Row {
-                            IconButton(onClick = { refreshProjectWorkspace(selectedProjectId) }) {
-                                Icon(Icons.Filled.Refresh, contentDescription = "Reload", tint = DevxColors.AccentBlueLight)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(DevxColors.BgCanvas)
+                                    .border(1.dp, DevxColors.Border, RoundedCornerShape(8.dp))
+                                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(if (localPreviewServer.isRunning()) DevxColors.Success else DevxColors.Warning)
+                                )
+                                Spacer(Modifier.width(7.dp))
+                                Text(
+                                    text = if (previewServerUrl.isNotBlank()) {
+                                        previewServerUrl.substringBefore("?v=")
+                                    } else {
+                                        "Local preview server starting..."
+                                    },
+                                    color = DevxColors.TextPrimary,
+                                    fontSize = 11.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
+
+                            IconButton(
+                                onClick = {
+                                    consoleLogs = emptyList()
+                                    refreshProjectWorkspace(selectedProjectId)
+                                },
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Icon(Icons.Filled.Refresh, contentDescription = "Reload", tint = DevxColors.AccentBlueLight, modifier = Modifier.size(18.dp))
+                            }
+
+                            IconButton(
+                                onClick = {
+                                    val openUrl = previewServerUrl.substringBefore("?v=")
+                                    if (openUrl.startsWith("http://127.0.0.1")) {
+                                        runCatching {
+                                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(openUrl)))
+                                        }
+                                    }
+                                },
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Icon(Icons.Filled.OpenInBrowser, contentDescription = "Open in Browser", tint = DevxColors.TextSecondary, modifier = Modifier.size(18.dp))
+                            }
+
+                            IconButton(
+                                onClick = { showConsole = !showConsole },
+                                modifier = Modifier.size(34.dp)
+                            ) {
+                                Icon(
+                                    Icons.Filled.Terminal,
+                                    contentDescription = "Console Logs",
+                                    tint = if (showConsole) DevxColors.AccentBlueLight else DevxColors.TextSecondary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = if (previewEntryPath != null) {
+                                    "Live HTTP Server · ${selectedProjectId}/${previewEntryPath}"
+                                } else {
+                                    "Live HTTP Server · ${localPreviewServer.getBaseUrl()}"
+                                },
+                                color = DevxColors.TextSecondary,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
                             val entryPath = previewEntryPath
                             if (entryPath != null) {
-                                TextButton(onClick = {
-                                    selectedFilePath = entryPath
-                                    editorContent = workspaceManager.readFile(selectedProjectId, entryPath)
-                                    editorDirty = false
-                                    activeTab = "code"
-                                }) {
-                                    Text("Edit HTML", color = DevxColors.AccentBlueLight, fontSize = 12.sp)
-                                }
+                                Text(
+                                    "Edit HTML",
+                                    color = DevxColors.AccentBlueLight,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    modifier = Modifier
+                                        .clickable {
+                                            selectedFilePath = entryPath
+                                            editorContent = workspaceManager.readFile(selectedProjectId, entryPath)
+                                            editorDirty = false
+                                            onChangeTab("code")
+                                        }
+                                        .padding(start = 8.dp)
+                                )
                             }
                         }
                     }
 
                     HorizontalDivider(color = DevxColors.Border)
 
-                    if (previewHtml.isNotBlank()) {
-                        LiveHtmlWebView(
-                            html = previewHtml,
+                    if (previewEntryPath != null && (previewServerUrl.isNotBlank() || previewHtml.isNotBlank())) {
+                        LiveLocalServerWebView(
+                            serverUrl = previewServerUrl,
+                            fallbackHtml = previewHtml,
                             reloadKey = previewVersion,
+                            onConsoleLog = { line ->
+                                consoleLogs = (consoleLogs + line).takeLast(40)
+                            },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .weight(1f)
@@ -594,23 +707,75 @@ fun StudioScreen(
                     } else {
                         Box(
                             modifier = Modifier
-                                .fillMaxSize()
+                                .fillMaxWidth()
+                                .weight(1f)
                                 .padding(24.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Text("No preview HTML in $selectedProjectId", color = DevxColors.TextPrimary, fontWeight = FontWeight.SemiBold)
+                                Text("No HTML preview in $selectedProjectId yet", color = DevxColors.TextPrimary, fontWeight = FontWeight.SemiBold)
                                 Text(
-                                    "Create a preview/index.html or run the Builder tab to generate an interactive app preview.",
+                                    "Generate a live preview/index.html now and serve it instantly on ${localPreviewServer.getBaseUrl().ifBlank { "http://127.0.0.1:4173" }}.",
                                     color = DevxColors.TextSecondary,
                                     fontSize = 12.sp
                                 )
-                                Button(
-                                    onClick = { activeTab = "builder" },
-                                    colors = ButtonDefaults.buttonColors(containerColor = DevxColors.AccentBlue),
-                                    shape = DevxButtonShape
-                                ) {
-                                    Text("Open Builder")
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(
+                                        onClick = {
+                                            workspaceManager.ensurePreviewHtml(selectedProjectId)
+                                            onProjectsChanged()
+                                            refreshProjectWorkspace(selectedProjectId)
+                                            statusBanner = "Generated preview/index.html — serving live on ${localPreviewServer.getBaseUrl()}"
+                                        },
+                                        colors = ButtonDefaults.buttonColors(containerColor = DevxColors.AccentBlue),
+                                        shape = DevxButtonShape
+                                    ) {
+                                        Text("Generate Live Preview")
+                                    }
+                                    OutlinedButton(
+                                        onClick = { onChangeTab("builder") },
+                                        shape = DevxButtonShape,
+                                        border = devxCardBorder()
+                                    ) {
+                                        Text("Builder", color = DevxColors.TextPrimary)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (showConsole) {
+                        HorizontalDivider(color = DevxColors.Border)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(130.dp)
+                                .background(DevxColors.BgRail)
+                                .padding(8.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text("WebView Console (${consoleLogs.size})", color = DevxColors.AccentBlueLight, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    "Clear",
+                                    color = DevxColors.TextSecondary,
+                                    fontSize = 10.sp,
+                                    modifier = Modifier.clickable { consoleLogs = emptyList() }
+                                )
+                            }
+                            Spacer(Modifier.height(4.dp))
+                            LazyColumn(modifier = Modifier.fillMaxSize()) {
+                                if (consoleLogs.isEmpty()) {
+                                    item {
+                                        Text("No console logs or errors yet.", color = DevxColors.TextMuted, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                                    }
+                                } else {
+                                    items(consoleLogs) { line ->
+                                        Text(line, color = DevxColors.TextPrimary, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                                    }
                                 }
                             }
                         }
@@ -957,7 +1122,7 @@ fun StudioScreen(
                             refreshProjectWorkspace(clean)
                             statusBanner = "Created project $clean with live Preview & APK workflow"
                             onAudit("create_project", "workspace", "Created $clean", "ok")
-                            activeTab = "preview"
+                            onChangeTab("preview")
                         }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = DevxColors.AccentBlue)
@@ -1041,9 +1206,11 @@ fun StudioScreen(
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-private fun LiveHtmlWebView(
-    html: String,
+private fun LiveLocalServerWebView(
+    serverUrl: String,
+    fallbackHtml: String,
     reloadKey: Int,
+    onConsoleLog: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     AndroidView(
@@ -1052,17 +1219,39 @@ private fun LiveHtmlWebView(
             WebView(ctx).apply {
                 settings.javaScriptEnabled = true
                 settings.domStorageEnabled = true
+                settings.databaseEnabled = true
+                settings.allowFileAccess = true
+                settings.allowContentAccess = true
                 settings.builtInZoomControls = false
+                settings.cacheMode = WebSettings.LOAD_NO_CACHE
                 setBackgroundColor(android.graphics.Color.parseColor("#131314"))
                 webViewClient = WebViewClient()
-                loadDataWithBaseURL("file:///android_asset/", html, "text/html", "UTF-8", null)
+                webChromeClient = object : WebChromeClient() {
+                    override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {
+                        if (consoleMessage != null) {
+                            val lvl = consoleMessage.messageLevel()?.name ?: "LOG"
+                            onConsoleLog("[$lvl] ${consoleMessage.message()} (L${consoleMessage.lineNumber()})")
+                        }
+                        return true
+                    }
+                }
+                if (serverUrl.isNotBlank()) {
+                    loadUrl(serverUrl)
+                } else {
+                    loadDataWithBaseURL("http://127.0.0.1/", fallbackHtml, "text/html", "UTF-8", null)
+                }
                 tag = reloadKey
             }
         },
         update = { webView ->
             if (webView.tag != reloadKey) {
                 webView.tag = reloadKey
-                webView.loadDataWithBaseURL("file:///android_asset/", html, "text/html", "UTF-8", null)
+                webView.clearCache(true)
+                if (serverUrl.isNotBlank()) {
+                    webView.loadUrl(serverUrl)
+                } else {
+                    webView.loadDataWithBaseURL("http://127.0.0.1/", fallbackHtml, "text/html", "UTF-8", null)
+                }
             }
         }
     )

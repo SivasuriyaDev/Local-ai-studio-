@@ -53,6 +53,7 @@ import com.devx.ai.engine.LocalInferenceClient
 import com.devx.ai.git.JGitManager
 import com.devx.ai.github.GitHubApiClient
 import com.devx.ai.github.GitHubAuthManager
+import com.devx.ai.preview.LocalPreviewServer
 import com.devx.ai.research.ResearchClient
 import com.devx.ai.terminal.LocalShellRunner
 import com.devx.ai.ui.ChatScreen
@@ -75,6 +76,8 @@ private data class NavDestination(
 )
 
 class MainActivity : ComponentActivity() {
+    private val localPreviewServer = LocalPreviewServer()
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -89,6 +92,8 @@ class MainActivity : ComponentActivity() {
         val workspaceManager = WorkspaceManager(applicationContext, gitManager)
         val shellRunner = LocalShellRunner(gitManager)
 
+        localPreviewServer.start(4173)
+
         setContent {
             DevxTheme {
                 DevxAppRoot(
@@ -96,6 +101,7 @@ class MainActivity : ComponentActivity() {
                     settingsStore = settingsStore,
                     llamaBridge = llamaBridge,
                     inferenceClient = inferenceClient,
+                    localPreviewServer = localPreviewServer,
                     gitManager = gitManager,
                     authManager = authManager,
                     githubApi = githubApi,
@@ -106,6 +112,11 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+
+    override fun onDestroy() {
+        localPreviewServer.stop()
+        super.onDestroy()
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -115,6 +126,7 @@ private fun DevxAppRoot(
     settingsStore: SettingsStore,
     llamaBridge: LlamaBridge,
     inferenceClient: LocalInferenceClient,
+    localPreviewServer: LocalPreviewServer,
     gitManager: JGitManager,
     authManager: GitHubAuthManager,
     githubApi: GitHubApiClient,
@@ -125,6 +137,7 @@ private fun DevxAppRoot(
     val scope = rememberCoroutineScope()
 
     var activeNav by remember { mutableStateOf("studio") }
+    var studioTab by remember { mutableStateOf("builder") }
     var settings by remember { mutableStateOf(settingsStore.load()) }
     var runtimeState by remember { mutableStateOf(ActiveRuntimeState()) }
     var projects by remember { mutableStateOf<List<WorkspaceProject>>(emptyList()) }
@@ -291,7 +304,10 @@ private fun DevxAppRoot(
             when (activeNav) {
                 "studio" -> StudioScreen(
                     workspaceManager = workspaceManager,
+                    localPreviewServer = localPreviewServer,
                     settings = settings,
+                    activeTab = studioTab,
+                    onChangeTab = { studioTab = it },
                     selectedProjectId = selectedProjectId,
                     projects = projects,
                     onSelectProject = { selectedProjectId = it },
@@ -306,6 +322,18 @@ private fun DevxAppRoot(
                     runtimeState = runtimeState,
                     settings = settings,
                     onOpenModels = { activeNav = "models" },
+                    onPreviewHtml = { html ->
+                        val targetProject = selectedProjectId.ifBlank { "devx-starter-app" }
+                        scope.launch {
+                            withContext(Dispatchers.IO) {
+                                workspaceManager.writeFile(targetProject, "preview/index.html", html)
+                            }
+                            selectedProjectId = targetProject
+                            studioTab = "preview"
+                            activeNav = "studio"
+                            recordAudit("chat_live_preview", "preview", "Loaded AI HTML output into $targetProject local preview server", "ok")
+                        }
+                    },
                     onAudit = { a, c, d, o -> recordAudit(a, c, d, o) }
                 )
 

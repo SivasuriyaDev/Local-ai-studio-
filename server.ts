@@ -582,22 +582,190 @@ app.get('/api/projects/:projectId/search', (req, res) => {
   }
 });
 
+function findProjectPreviewEntry(dir: string): string | null {
+  const candidates = [
+    'preview/index.html',
+    'dist/index.html',
+    'index.html',
+    'public/index.html',
+    'web/index.html',
+  ];
+  for (const rel of candidates) {
+    const full = resolveSafePath(dir, rel);
+    if (fs.existsSync(full) && fs.statSync(full).isFile()) {
+      return rel;
+    }
+  }
+  return null;
+}
+
+function getPreviewMimeType(filePath: string): string {
+  const ext = path.extname(filePath).toLowerCase();
+  const map: Record<string, string> = {
+    '.html': 'text/html; charset=utf-8',
+    '.htm': 'text/html; charset=utf-8',
+    '.css': 'text/css; charset=utf-8',
+    '.js': 'application/javascript; charset=utf-8',
+    '.mjs': 'application/javascript; charset=utf-8',
+    '.json': 'application/json; charset=utf-8',
+    '.svg': 'image/svg+xml',
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.gif': 'image/gif',
+    '.webp': 'image/webp',
+    '.ico': 'image/x-icon',
+    '.wasm': 'application/wasm',
+    '.woff': 'font/woff',
+    '.woff2': 'font/woff2',
+    '.ttf': 'font/ttf',
+    '.xml': 'application/xml; charset=utf-8',
+  };
+  return map[ext] || 'text/plain; charset=utf-8';
+}
+
 app.get('/api/projects/:projectId/preview', (req, res) => {
   try {
     const projectId = req.params.projectId;
     const dir = getProjectDir(projectId);
-    const candidates = ['index.html', 'preview/index.html', 'public/index.html', 'web/index.html'];
-    for (const rel of candidates) {
+    const rel = findProjectPreviewEntry(dir);
+    if (rel) {
       const full = resolveSafePath(dir, rel);
-      if (fs.existsSync(full) && fs.statSync(full).isFile()) {
-        const html = fs.readFileSync(full, 'utf8');
-        res.json({ found: true, path: rel, html });
-        return;
-      }
+      const html = fs.readFileSync(full, 'utf8');
+      res.json({
+        found: true,
+        path: rel,
+        html,
+        previewUrl: `/preview-live/${encodeURIComponent(projectId)}/${rel}`,
+      });
+      return;
     }
-    res.json({ found: false, path: null, html: null });
+    res.json({ found: false, path: null, html: null, previewUrl: null });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Preview lookup failed' });
+  }
+});
+
+app.post('/api/projects/:projectId/preview/generate', (req, res) => {
+  try {
+    const projectId = req.params.projectId;
+    const dir = getProjectDir(projectId);
+    const existing = findProjectPreviewEntry(dir);
+    if (existing) {
+      const html = fs.readFileSync(resolveSafePath(dir, existing), 'utf8');
+      res.json({
+        found: true,
+        path: existing,
+        html,
+        previewUrl: `/preview-live/${encodeURIComponent(projectId)}/${existing}`,
+      });
+      return;
+    }
+    const safeName = projectId.replace(/[<>&"]/g, '');
+    const html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>${safeName} · Live Preview</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; min-height: 100vh; background: #131314; color: #e3e3e3; font-family: system-ui, -apple-system, sans-serif; padding: 18px; display: flex; flex-direction: column; gap: 12px; }
+    .card { background: #1e1f20; border: 1px solid #2e3033; border-radius: 14px; padding: 16px; }
+    h1 { margin: 0 0 6px; font-size: 18px; color: #fff; }
+    p { margin: 0; font-size: 13px; color: #9aa0a6; line-height: 1.5; }
+    .row { display: flex; gap: 8px; margin-top: 12px; }
+    input { flex: 1; background: #131314; border: 1px solid #3c4043; border-radius: 10px; padding: 10px 12px; color: #fff; font-size: 13px; }
+    button { background: #1a73e8; color: #fff; border: none; border-radius: 10px; padding: 10px 16px; font-size: 13px; font-weight: 600; cursor: pointer; }
+    ul { list-style: none; padding: 0; margin: 12px 0 0; display: flex; flex-direction: column; gap: 8px; }
+    li { background: #131314; border: 1px solid #2e3033; border-radius: 10px; padding: 10px 12px; font-size: 13px; display: flex; justify-content: space-between; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>${safeName}</h1>
+    <p>Served live from DEVX local preview server. Edit <code>preview/index.html</code> to see changes immediately.</p>
+  </div>
+  <div class="card">
+    <div class="row">
+      <input id="inp" placeholder="Test interactive UI state..." />
+      <button id="add">Add</button>
+    </div>
+    <ul id="list"></ul>
+  </div>
+  <script>
+    const items = ['Local HTTP Preview Server active', 'Live reload ready on save'];
+    const list = document.getElementById('list');
+    const inp = document.getElementById('inp');
+    function draw() {
+      list.innerHTML = items.map((x, i) => '<li><span>' + x + '</span><span style="color:#8ab4f8">#' + (i + 1) + '</span></li>').join('');
+    }
+    document.getElementById('add').onclick = () => {
+      const v = inp.value.trim();
+      if (!v) return;
+      items.unshift(v.replace(/[<>&]/g, ''));
+      inp.value = '';
+      draw();
+    };
+    draw();
+  </script>
+</body>
+</html>`;
+    const targetRel = 'preview/index.html';
+    const full = resolveSafePath(dir, targetRel);
+    fs.mkdirSync(path.dirname(full), { recursive: true });
+    fs.writeFileSync(full, html, 'utf8');
+    recordFileVersion(projectId, targetRel, html, 'Generated live preview entry');
+    res.json({
+      found: true,
+      path: targetRel,
+      html,
+      previewUrl: `/preview-live/${encodeURIComponent(projectId)}/${targetRel}`,
+    });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'Preview generation failed' });
+  }
+});
+
+// Real local HTTP preview server serving multi-file project assets cleanly
+app.get(['/preview-live/:projectId', '/preview-live/:projectId/*'], (req, res) => {
+  try {
+    const projectId = req.params.projectId;
+    const dir = getProjectDir(projectId);
+    const wildcard = ((req.params as Record<string, string>)['0'] || '').replace(/^\/+/, '');
+    const entry = findProjectPreviewEntry(dir);
+
+    let targetRel = wildcard;
+    if (!targetRel) {
+      if (!entry) {
+        res.status(404).type('text/html').send('<h3>No preview HTML found in project</h3>');
+        return;
+      }
+      targetRel = entry;
+    }
+
+    let full = resolveSafePath(dir, targetRel);
+    if (fs.existsSync(full) && fs.statSync(full).isDirectory()) {
+      full = resolveSafePath(full, 'index.html');
+    }
+    if ((!fs.existsSync(full) || !fs.statSync(full).isFile()) && entry && entry.includes('/')) {
+      const parentDir = path.dirname(entry);
+      const fallback = resolveSafePath(dir, path.posix.join(parentDir, targetRel));
+      if (fs.existsSync(fallback) && fs.statSync(fallback).isFile()) {
+        full = fallback;
+      }
+    }
+
+    if (!fs.existsSync(full) || !fs.statSync(full).isFile()) {
+      res.status(404).type('text/plain').send(`Not found: ${targetRel}`);
+      return;
+    }
+
+    res.setHeader('Content-Type', getPreviewMimeType(full));
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.sendFile(full);
+  } catch (err) {
+    res.status(400).type('text/plain').send(err instanceof Error ? err.message : 'Preview server error');
   }
 });
 

@@ -101,12 +101,25 @@ class WorkspaceManager(
 
     fun findPreviewHtml(projectId: String): Pair<String?, String> {
         val dir = projectDir(projectId)
-        val candidates = listOf("preview/index.html", "index.html", "public/index.html")
+        val candidates = listOf("preview/index.html", "dist/index.html", "index.html", "public/index.html", "web/index.html")
         for (c in candidates) {
             val f = File(dir, c)
             if (f.exists() && f.isFile) return c to f.readText(Charsets.UTF_8)
         }
         return null to ""
+    }
+
+    fun ensurePreviewHtml(projectId: String, description: String = ""): Pair<String, String> {
+        val (existingPath, existingHtml) = findPreviewHtml(projectId)
+        if (existingPath != null && existingHtml.isNotBlank()) {
+            return existingPath to existingHtml
+        }
+        val html = buildInteractiveAppPreviewHtml(
+            projectId,
+            description.ifBlank { "Live local HTTP server preview for $projectId" }
+        )
+        writeFile(projectId, "preview/index.html", html)
+        return "preview/index.html" to html
     }
 
     fun injectAndroidWorkflow(projectId: String): String {

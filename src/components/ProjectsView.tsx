@@ -52,6 +52,7 @@ interface PreviewResponse {
   found: boolean;
   path: string | null;
   html: string;
+  previewUrl?: string | null;
 }
 
 interface WorkflowResponse {
@@ -82,6 +83,7 @@ export function ProjectsView({
     found: false,
     path: null,
     html: '',
+    previewUrl: null,
   });
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewNonce, setPreviewNonce] = useState(0);
@@ -150,11 +152,30 @@ export function ProjectsView({
       setPreviewData(data);
       setPreviewNonce((n) => n + 1);
     } catch {
-      setPreviewData({ found: false, path: null, html: '' });
+      setPreviewData({ found: false, path: null, html: '', previewUrl: null });
     } finally {
       setPreviewLoading(false);
     }
   }, []);
+
+  const generateProjectPreview = async () => {
+    if (!selectedProjectId) return;
+    setPreviewLoading(true);
+    try {
+      const data = await apiFetch<PreviewResponse>(
+        `/api/projects/${encodeURIComponent(selectedProjectId)}/preview/generate`,
+        { method: 'POST' },
+      );
+      setPreviewData(data);
+      setPreviewNonce((n) => n + 1);
+      await loadTree(selectedProjectId);
+      setStatusMessage(`Live preview server active at ${data.previewUrl}`);
+    } catch (err) {
+      setStatusMessage(err instanceof Error ? err.message : 'Preview generation failed');
+    } finally {
+      setPreviewLoading(false);
+    }
+  };
 
   const loadWorkflow = useCallback(async (pid: string) => {
     try {
@@ -233,7 +254,11 @@ export function ProjectsView({
       prev.map((t) => (t.path === activeTab.path ? { ...t, savedContent: t.content } : t)),
     );
     setStatusMessage(`Saved ${activeTab.path} with automatic rollback snapshot.`);
-    if (activeTab.path.endsWith('.html')) {
+    if (
+      activeTab.path.endsWith('.html') ||
+      activeTab.path.endsWith('.css') ||
+      activeTab.path.endsWith('.js')
+    ) {
       loadPreview(selectedProjectId).catch(() => undefined);
     }
     if (activeTab.path.endsWith('.yml') || activeTab.path.endsWith('.yaml')) {
@@ -485,17 +510,24 @@ export function ProjectsView({
       );
     });
 
-  // Live preview reflects unsaved HTML edits if preview file is currently open in Code tab
+  // Live preview serves from real local HTTP server (/preview-live/...) and falls back to unsaved Code edits
   const liveEditedPreviewTab = tabs.find(
     (t) =>
       t.path === previewData.path ||
       t.path === 'preview/index.html' ||
       t.path === 'index.html',
   );
+  const hasUnsavedPreviewEdits = Boolean(
+    liveEditedPreviewTab && liveEditedPreviewTab.content !== liveEditedPreviewTab.savedContent,
+  );
   const effectivePreviewHtml = liveEditedPreviewTab
     ? liveEditedPreviewTab.content
     : previewData.html;
   const effectivePreviewPath = liveEditedPreviewTab?.path ?? previewData.path;
+  const liveServerSrc =
+    previewData.previewUrl && !hasUnsavedPreviewEdits
+      ? `${previewData.previewUrl}?v=${previewNonce}`
+      : null;
 
   const unifiedDiff =
     activeTab && activeTab.content !== activeTab.savedContent
@@ -941,31 +973,58 @@ export function ProjectsView({
             </div>
           </div>
 
-          {/* TAB 1: LIVE APP PREVIEW */}
+          {/* TAB 1: LIVE LOCAL SERVER APP PREVIEW */}
           {studioTab === 'preview' && (
             <div className="flex min-h-0 flex-1 flex-col bg-[#131314]">
+              {/* Local Preview Server Address Bar */}
+              <div className="flex items-center justify-between gap-3 border-b border-[#2E3033] bg-[#18191B] px-4 py-2 text-[11px] text-[#9AA0A6]">
+                <div className="flex min-w-0 flex-1 items-center gap-2 rounded-md border border-[#2E3033] bg-[#131314] px-2.5 py-1">
+                  <span
+                    className={`h-2 w-2 shrink-0 rounded-full ${
+                      liveServerSrc || effectivePreviewHtml ? 'bg-emerald-400' : 'bg-[#757B82]'
+                    }`}
+                  />
+                  <span className="truncate font-mono text-[#E3E3E3]">
+                    {previewData.previewUrl
+                      ? `${window.location.origin}${previewData.previewUrl}`
+                      : `${window.location.origin}/preview-live/${selectedProjectId}/`}
+                  </span>
+                </div>
+                {effectivePreviewPath && (
+                  <button
+                    type="button"
+                    onClick={() => openFile(effectivePreviewPath)}
+                    className="shrink-0 font-medium text-[#8AB4F8] hover:underline"
+                  >
+                    Edit HTML
+                  </button>
+                )}
+              </div>
+
               <div className="flex min-h-0 flex-1 items-center justify-center overflow-auto p-4 sm:p-5">
-                {effectivePreviewHtml ? (
+                {liveServerSrc || effectivePreviewHtml ? (
                   previewViewport === 'mobile' ? (
                     <div className="flex h-[740px] max-h-full w-[390px] max-w-full flex-col overflow-hidden rounded-[34px] border-[8px] border-[#282A2C] bg-[#0B0E14] shadow-2xl">
                       <div className="flex h-6 shrink-0 items-center justify-center bg-[#0B0E14]">
                         <div className="h-1.5 w-20 rounded-full bg-[#282A2C]" />
                       </div>
                       <iframe
-                        key={`${selectedProjectId}-${previewNonce}`}
+                        key={`${selectedProjectId}-${previewNonce}-${hasUnsavedPreviewEdits ? 'draft' : 'srv'}`}
                         title={`Live mobile preview for ${selectedProjectId}`}
-                        sandbox="allow-scripts"
-                        srcDoc={effectivePreviewHtml}
+                        sandbox="allow-scripts allow-same-origin allow-forms"
+                        src={liveServerSrc ?? undefined}
+                        srcDoc={liveServerSrc ? undefined : effectivePreviewHtml}
                         className="h-full w-full flex-1 border-0 bg-[#0B0E14]"
                       />
                     </div>
                   ) : (
                     <div className="h-full w-full overflow-hidden rounded-xl border border-[#2E3033] bg-[#0B0E14]">
                       <iframe
-                        key={`${selectedProjectId}-${previewNonce}`}
+                        key={`${selectedProjectId}-${previewNonce}-${hasUnsavedPreviewEdits ? 'draft' : 'srv'}`}
                         title={`Live desktop preview for ${selectedProjectId}`}
-                        sandbox="allow-scripts"
-                        srcDoc={effectivePreviewHtml}
+                        sandbox="allow-scripts allow-same-origin allow-forms"
+                        src={liveServerSrc ?? undefined}
+                        srcDoc={liveServerSrc ? undefined : effectivePreviewHtml}
                         className="h-full w-full border-0 bg-white"
                       />
                     </div>
@@ -977,18 +1036,27 @@ export function ProjectsView({
                       No HTML preview entry found in {selectedProjectId}
                     </h3>
                     <p className="text-xs leading-relaxed text-[#9AA0A6]">
-                      Create a new app with the Studio Builder on the left or add{' '}
-                      <code className="text-[#8AB4F8]">preview/index.html</code> to render an
-                      interactive app preview here.
+                      Generate a live <code className="text-[#8AB4F8]">preview/index.html</code> now
+                      and serve it immediately on the local preview server.
                     </p>
-                    <button
-                      type="button"
-                      onClick={() => setStudioTab('code')}
-                      className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#1A73E8] px-4 py-2 text-xs font-medium text-white hover:bg-[#1B66C9]"
-                    >
-                      <Code2 className="h-3.5 w-3.5" />
-                      <span>Open Code Explorer</span>
-                    </button>
+                    <div className="flex flex-wrap items-center justify-center gap-2">
+                      <button
+                        type="button"
+                        onClick={generateProjectPreview}
+                        className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#1A73E8] px-4 py-2 text-xs font-medium text-white hover:bg-[#1B66C9]"
+                      >
+                        <Sparkles className="h-3.5 w-3.5" />
+                        <span>Generate Live Preview</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setStudioTab('code')}
+                        className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-[#3C4043] bg-[#1E1F20] px-4 py-2 text-xs font-medium text-[#E3E3E3] hover:bg-[#282A2C]"
+                      >
+                        <Code2 className="h-3.5 w-3.5" />
+                        <span>Open Code</span>
+                      </button>
+                    </div>
                   </div>
                 )}
               </div>
@@ -997,17 +1065,11 @@ export function ProjectsView({
               <div className="flex items-center justify-between border-t border-[#2E3033] bg-[#18191B] px-4 py-1.5 text-[11px] text-[#9AA0A6]">
                 <span className="truncate font-mono">
                   {effectivePreviewPath
-                    ? `${selectedProjectId}/${effectivePreviewPath}`
+                    ? `Local Preview Server · ${selectedProjectId}/${effectivePreviewPath}${hasUnsavedPreviewEdits ? ' (unsaved draft)' : ''}`
                     : `${selectedProjectId} · no preview file`}
                 </span>
-                {effectivePreviewPath && (
-                  <button
-                    type="button"
-                    onClick={() => openFile(effectivePreviewPath)}
-                    className="shrink-0 font-medium text-[#8AB4F8] hover:underline"
-                  >
-                    Edit Preview HTML
-                  </button>
+                {previewData.previewUrl && (
+                  <span className="shrink-0 font-mono text-emerald-400">HTTP 200 · Live</span>
                 )}
               </div>
             </div>
