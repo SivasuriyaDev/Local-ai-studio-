@@ -1,7 +1,7 @@
 # DEVX AI — Android APK Build Instructions
 
 ## Prerequisites
-- Android Studio Ladybug (2024.2+) or Gradle 8.11.1+
+- Android Studio Meerkat (2024.3+) or Gradle 8.13+
 - Android SDK Platform 35 + NDK r27 (27.2.12479018) + CMake 3.22.1
 - JDK 17
 

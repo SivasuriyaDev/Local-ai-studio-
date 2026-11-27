@@ -4,6 +4,9 @@ import android.content.Context
 
 data class DevxSettings(
     val offlineMode: Boolean = false,
+    val darkTheme: Boolean = false,
+    val lastProjectId: String = "",
+    val lastChatSessionId: String = "",
     val askBeforeExternalDownload: Boolean = true,
     val askBeforeGitPush: Boolean = true,
     val askBeforeDeleteFiles: Boolean = true,
@@ -20,6 +23,9 @@ class SettingsStore(context: Context) {
 
     fun load(): DevxSettings = DevxSettings(
         offlineMode = prefs.getBoolean("offlineMode", false),
+        darkTheme = prefs.getBoolean("darkTheme", false),
+        lastProjectId = prefs.getString("lastProjectId", "") ?: "",
+        lastChatSessionId = prefs.getString("lastChatSessionId", "") ?: "",
         askBeforeExternalDownload = prefs.getBoolean("askBeforeExternalDownload", true),
         askBeforeGitPush = prefs.getBoolean("askBeforeGitPush", true),
         askBeforeDeleteFiles = prefs.getBoolean("askBeforeDeleteFiles", true),
@@ -35,6 +41,9 @@ class SettingsStore(context: Context) {
     fun save(s: DevxSettings) {
         prefs.edit()
             .putBoolean("offlineMode", s.offlineMode)
+            .putBoolean("darkTheme", s.darkTheme)
+            .putString("lastProjectId", s.lastProjectId)
+            .putString("lastChatSessionId", s.lastChatSessionId)
             .putBoolean("askBeforeExternalDownload", s.askBeforeExternalDownload)
             .putBoolean("askBeforeGitPush", s.askBeforeGitPush)
             .putBoolean("askBeforeDeleteFiles", s.askBeforeDeleteFiles)

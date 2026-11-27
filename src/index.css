@@ -13,9 +13,16 @@
   #root {
     height: 100%;
     font-family: var(--font-sans);
+    background-color: #ffffff;
+    color: #1f1f1f;
+    letter-spacing: 0.01em;
+  }
+
+  html.dark,
+  html.dark body,
+  html.dark #root {
     background-color: #131314;
     color: #e3e3e3;
-    letter-spacing: 0.01em;
   }
 
   h1,
@@ -34,6 +41,126 @@
   }
 }
 
+/* Google AI Studio Light Theme (Default when html does not have .dark) */
+html:not(.dark) .bg-\[\#131314\] {
+  background-color: #ffffff;
+}
+
+html:not(.dark) .bg-\[\#18191B\],
+html:not(.dark) .bg-\[\#18191B\]\/95 {
+  background-color: #f8f9fa;
+}
+
+html:not(.dark) .bg-\[\#1E1F20\] {
+  background-color: #f0f4f9;
+}
+
+html:not(.dark) .bg-\[\#202124\] {
+  background-color: #edf2fa;
+}
+
+html:not(.dark) .bg-\[\#282A2C\] {
+  background-color: #e8f0fe;
+}
+
+html:not(.dark) .bg-\[\#0B0E14\],
+html:not(.dark) .bg-\[\#0d1117\],
+html:not(.dark) .bg-zinc-950,
+html:not(.dark) .bg-zinc-900 {
+  background-color: #f8f9fa;
+}
+
+html:not(.dark) .hover\:bg-\[\#282A2C\]:hover {
+  background-color: #e8f0fe;
+}
+
+html:not(.dark) .hover\:bg-\[\#202124\]:hover {
+  background-color: #edf2fa;
+}
+
+html:not(.dark) .border-\[\#2E3033\] {
+  border-color: #e0e3eb;
+}
+
+html:not(.dark) .border-\[\#3C4043\] {
+  border-color: #dadce0;
+}
+
+html:not(.dark) .text-\[\#E3E3E3\] {
+  color: #1f1f1f;
+}
+
+html:not(.dark) .text-\[\#C4C7C5\] {
+  color: #3c4043;
+}
+
+html:not(.dark) .text-\[\#9AA0A6\] {
+  color: #5f6368;
+}
+
+html:not(.dark) .text-\[\#757B82\] {
+  color: #70757a;
+}
+
+html:not(.dark) .text-\[\#8AB4F8\] {
+  color: #1a73e8;
+}
+
+html:not(.dark) .hover\:text-white:hover:not(.bg-\[\#1A73E8\]),
+html:not(.dark) .hover\:text-\[\#E3E3E3\]:hover {
+  color: #1f1f1f;
+}
+
+html:not(.dark) .hover\:text-\[\#8AB4F8\]:hover {
+  color: #1a73e8;
+}
+
+html:not(.dark) .focus\:border-\[\#8AB4F8\]:focus,
+html:not(.dark) .focus-within\:border-\[\#8AB4F8\]:focus-within {
+  border-color: #1a73e8;
+}
+
+html:not(.dark) .text-emerald-400,
+html:not(.dark) .text-emerald-300 {
+  color: #137333;
+}
+
+html:not(.dark) .bg-emerald-500\/15 {
+  background-color: #e6f4ea;
+}
+
+html:not(.dark) .bg-blue-500\/15 {
+  background-color: #e8f0fe;
+}
+
+html:not(.dark) .text-amber-400,
+html:not(.dark) .text-amber-300,
+html:not(.dark) .text-amber-200,
+html:not(.dark) .text-amber-100\/90 {
+  color: #b06000;
+}
+
+html:not(.dark) .bg-amber-500\/10 {
+  background-color: #fef7e0;
+}
+
+html:not(.dark) .border-amber-500\/40 {
+  border-color: #f9ab00;
+}
+
+html:not(.dark) .text-red-400,
+html:not(.dark) .text-red-300 {
+  color: #c5221f;
+}
+
+html:not(.dark) .placeholder-\[\#757B82\]::placeholder {
+  color: #70757a;
+}
+
+html:not(.dark) .bg-\[\#1A73E8\] {
+  color: #ffffff;
+}
+
 /* Google AI Studio minimal scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
@@ -45,12 +172,12 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(154, 160, 166, 0.24);
+  background: rgba(95, 99, 104, 0.28);
   border-radius: 3px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(154, 160, 166, 0.42);
+  background: rgba(95, 99, 104, 0.48);
 }
 
 @media (prefers-reduced-motion: reduce) {

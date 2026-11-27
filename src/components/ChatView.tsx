@@ -34,9 +34,17 @@ const STARTERS = {
   ],
 };
 
+const LAST_CHAT_STORAGE_KEY = 'devx_last_chat_session_id';
+
 export function ChatView({ modelState, onNavigate }: ChatViewProps) {
   const [sessions, setSessions] = useState<ChatSession[]>([]);
-  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(() => {
+    try {
+      return localStorage.getItem(LAST_CHAT_STORAGE_KEY);
+    } catch {
+      return null;
+    }
+  });
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [language, setLanguage] = useState<'en' | 'ta'>('en');
   const [useRag, setUseRag] = useState(true);
@@ -52,9 +60,19 @@ export function ChatView({ modelState, onNavigate }: ChatViewProps) {
   const loadSessions = async () => {
     const list = await apiFetch<ChatSession[]>('/api/chats');
     setSessions(list);
-    if (list.length > 0 && !activeSessionId) {
-      setActiveSessionId(list[0].id);
-      setLanguage(list[0].language);
+    if (list.length > 0) {
+      let savedId: string | null = null;
+      try {
+        savedId = localStorage.getItem(LAST_CHAT_STORAGE_KEY);
+      } catch {
+        savedId = null;
+      }
+      const preferred =
+        list.find((s) => s.id === activeSessionId) ??
+        list.find((s) => s.id === savedId) ??
+        list[0];
+      setActiveSessionId(preferred.id);
+      setLanguage(preferred.language);
     }
   };
 
@@ -63,6 +81,15 @@ export function ChatView({ modelState, onNavigate }: ChatViewProps) {
   }, []);
 
   useEffect(() => {
+    try {
+      if (activeSessionId) {
+        localStorage.setItem(LAST_CHAT_STORAGE_KEY, activeSessionId);
+      } else {
+        localStorage.removeItem(LAST_CHAT_STORAGE_KEY);
+      }
+    } catch {
+      // Ignore storage errors
+    }
     if (!activeSessionId) {
       setMessages([]);
       return;

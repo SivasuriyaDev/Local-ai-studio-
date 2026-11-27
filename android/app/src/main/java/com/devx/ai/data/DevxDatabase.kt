@@ -10,6 +10,8 @@ import androidx.room.PrimaryKey
 import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Entity(tableName = "knowledge_entries")
 data class KnowledgeEntity(
@@ -37,6 +39,19 @@ data class ChatMessageEntity(
     val content: String,
     val modelUsed: String = "",
     val ragSources: String = "",
+    val createdAt: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "build_turns")
+data class BuildTurnEntity(
+    @PrimaryKey val id: String,
+    val projectId: String,
+    val prompt: String,
+    val thoughtText: String = "",
+    val thoughtSeconds: Int = 1,
+    val changedFilesSerialized: String = "",
+    val executionsSerialized: String = "",
+    val summary: String = "",
     val createdAt: Long = System.currentTimeMillis()
 )
 
@@ -90,6 +105,21 @@ interface ChatDao {
 }
 
 @Dao
+interface BuildTurnDao {
+    @Query("SELECT * FROM build_turns WHERE projectId = :projectId ORDER BY createdAt ASC")
+    suspend fun getForProject(projectId: String): List<BuildTurnEntity>
+
+    @Query("SELECT * FROM build_turns ORDER BY createdAt DESC LIMIT :limit")
+    suspend fun recent(limit: Int = 30): List<BuildTurnEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insert(turn: BuildTurnEntity)
+
+    @Query("DELETE FROM build_turns WHERE projectId = :projectId")
+    suspend fun deleteForProject(projectId: String)
+}
+
+@Dao
 interface AuditDao {
     @Query("SELECT * FROM audit_logs ORDER BY createdAt DESC LIMIT 50")
     suspend fun recent(): List<AuditLogEntity>
@@ -103,19 +133,42 @@ interface AuditDao {
         KnowledgeEntity::class,
         ChatSessionEntity::class,
         ChatMessageEntity::class,
+        BuildTurnEntity::class,
         AuditLogEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class DevxDatabase : RoomDatabase() {
     abstract fun knowledgeDao(): KnowledgeDao
     abstract fun chatDao(): ChatDao
+    abstract fun buildTurnDao(): BuildTurnDao
     abstract fun auditDao(): AuditDao
 
     companion object {
         @Volatile
         private var INSTANCE: DevxDatabase? = null
+
+        private val MIGRATION_2_3 = object : Migration(2, 3) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `build_turns` (
+                        `id` TEXT NOT NULL,
+                        `projectId` TEXT NOT NULL,
+                        `prompt` TEXT NOT NULL,
+                        `thoughtText` TEXT NOT NULL,
+                        `thoughtSeconds` INTEGER NOT NULL,
+                        `changedFilesSerialized` TEXT NOT NULL,
+                        `executionsSerialized` TEXT NOT NULL,
+                        `summary` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
 
         fun getInstance(context: Context): DevxDatabase {
             return INSTANCE ?: synchronized(this) {
@@ -124,6 +177,7 @@ abstract class DevxDatabase : RoomDatabase() {
                     DevxDatabase::class.java,
                     "devx_ai_local.db"
                 )
+                    .addMigrations(MIGRATION_2_3)
                     .fallbackToDestructiveMigration()
                     .build()
                     .also { INSTANCE = it }
@@ -152,7 +206,7 @@ abstract class DevxDatabase : RoomDatabase() {
                     id = "seed-apk-workflow",
                     title = "GitHub Actions Node 24 Android APK Build Rules",
                     category = "error_solution",
-                    content = "Never reference secrets.* inside if: expressions (use env: + GITHUB_OUTPUT). Use actions/checkout@v6, actions/setup-java@v5, gradle/actions/setup-gradle@v6, actions/upload-artifact@v6, and native ANDROID_HOME sdkmanager.",
+                    content = "Never reference secrets.* inside if: expressions (use env: + GITHUB_OUTPUT). Use actions/checkout@v6, actions/setup-java@v5, gradle/actions/setup-gradle@v6 (Gradle 8.13), actions/upload-artifact@v6, and native ANDROID_HOME sdkmanager.",
                     updatedAt = now - 2000
                 )
             )

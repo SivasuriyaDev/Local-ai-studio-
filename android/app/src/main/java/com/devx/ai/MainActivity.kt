@@ -20,6 +20,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.ChatBubbleOutline
+import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -102,21 +104,19 @@ class MainActivity : ComponentActivity() {
         }
 
         setContent {
-            DevxTheme {
-                DevxAppRoot(
-                    db = db,
-                    settingsStore = settingsStore,
-                    llamaBridge = llamaBridge,
-                    inferenceClient = inferenceClient,
-                    localPreviewServer = previewServer,
-                    gitManager = gitManager,
-                    authManager = authManager,
-                    githubApi = githubApi,
-                    researchClient = researchClient,
-                    workspaceManager = workspaceManager,
-                    shellRunner = shellRunner
-                )
-            }
+            DevxAppRoot(
+                db = db,
+                settingsStore = settingsStore,
+                llamaBridge = llamaBridge,
+                inferenceClient = inferenceClient,
+                localPreviewServer = previewServer,
+                gitManager = gitManager,
+                authManager = authManager,
+                githubApi = githubApi,
+                researchClient = researchClient,
+                workspaceManager = workspaceManager,
+                shellRunner = shellRunner
+            )
         }
     }
 
@@ -149,7 +149,16 @@ private fun DevxAppRoot(
     var settings by remember { mutableStateOf(settingsStore.load()) }
     var runtimeState by remember { mutableStateOf(ActiveRuntimeState()) }
     var projects by remember { mutableStateOf<List<WorkspaceProject>>(emptyList()) }
-    var selectedProjectId by remember { mutableStateOf("") }
+    var selectedProjectId by remember { mutableStateOf(settings.lastProjectId) }
+
+    fun persistSelectedProject(id: String) {
+        selectedProjectId = id
+        if (id.isNotBlank() && settings.lastProjectId != id) {
+            val updated = settings.copy(lastProjectId = id)
+            settings = updated
+            settingsStore.save(updated)
+        }
+    }
 
     fun refreshProjects() {
         scope.launch {
@@ -158,7 +167,8 @@ private fun DevxAppRoot(
             }
             projects = list
             if (selectedProjectId.isBlank() || list.none { it.id == selectedProjectId }) {
-                selectedProjectId = list.firstOrNull()?.id.orEmpty()
+                val remembered = settings.lastProjectId.takeIf { id -> id.isNotBlank() && list.any { it.id == id } }
+                persistSelectedProject(remembered ?: list.firstOrNull()?.id.orEmpty())
             }
         }
     }
@@ -208,6 +218,7 @@ private fun DevxAppRoot(
         )
     }
 
+    DevxTheme(darkTheme = settings.darkTheme) {
     Scaffold(
         containerColor = DevxColors.BgCanvas,
         topBar = {
@@ -282,6 +293,21 @@ private fun DevxAppRoot(
                         }
 
                         IconButton(
+                            onClick = {
+                                val updated = settings.copy(darkTheme = !settings.darkTheme)
+                                settings = updated
+                                settingsStore.save(updated)
+                            }
+                        ) {
+                            Icon(
+                                if (settings.darkTheme) Icons.Filled.LightMode else Icons.Filled.DarkMode,
+                                contentDescription = "Toggle Light / Dark Theme",
+                                tint = DevxColors.TextSecondary,
+                                modifier = Modifier.size(19.dp)
+                            )
+                        }
+
+                        IconButton(
                             onClick = { activeNav = if (activeNav == "more") "studio" else "more" }
                         ) {
                             Icon(
@@ -342,6 +368,7 @@ private fun DevxAppRoot(
         ) {
             when (activeNav) {
                 "studio" -> StudioScreen(
+                    db = db,
                     workspaceManager = workspaceManager,
                     localPreviewServer = localPreviewServer,
                     llamaBridge = llamaBridge,
@@ -352,7 +379,7 @@ private fun DevxAppRoot(
                     onChangeTab = { studioTab = it },
                     selectedProjectId = selectedProjectId,
                     projects = projects,
-                    onSelectProject = { selectedProjectId = it },
+                    onSelectProject = { persistSelectedProject(it) },
                     onProjectsChanged = { refreshProjects() },
                     onAudit = { a, c, d, o -> recordAudit(a, c, d, o) }
                 )
@@ -363,6 +390,14 @@ private fun DevxAppRoot(
                     inferenceClient = inferenceClient,
                     runtimeState = runtimeState,
                     settings = settings,
+                    initialSessionId = settings.lastChatSessionId,
+                    onSessionSelected = { sid ->
+                        if (sid.isNotBlank() && settings.lastChatSessionId != sid) {
+                            val updated = settings.copy(lastChatSessionId = sid)
+                            settings = updated
+                            settingsStore.save(updated)
+                        }
+                    },
                     onOpenModels = { activeNav = "models" },
                     onPreviewHtml = { html ->
                         val targetProject = selectedProjectId.ifBlank { "devx-starter-app" }
@@ -370,7 +405,7 @@ private fun DevxAppRoot(
                             withContext(Dispatchers.IO) {
                                 workspaceManager.writeFile(targetProject, "preview/index.html", html)
                             }
-                            selectedProjectId = targetProject
+                            persistSelectedProject(targetProject)
                             studioTab = "preview"
                             activeNav = "studio"
                             recordAudit("chat_live_preview", "preview", "Loaded AI HTML output into $targetProject local preview server", "ok")
@@ -386,7 +421,7 @@ private fun DevxAppRoot(
                     workspaceManager = workspaceManager,
                     settings = settings,
                     selectedProjectId = selectedProjectId,
-                    onSelectProject = { selectedProjectId = it },
+                    onSelectProject = { persistSelectedProject(it) },
                     onProjectsChanged = { refreshProjects() },
                     onAudit = { a, c, d, o -> recordAudit(a, c, d, o) }
                 )
@@ -419,5 +454,6 @@ private fun DevxAppRoot(
                 )
             }
         }
+    }
     }
 }

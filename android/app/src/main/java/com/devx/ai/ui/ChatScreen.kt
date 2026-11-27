@@ -81,6 +81,8 @@ fun ChatScreen(
     inferenceClient: LocalInferenceClient,
     runtimeState: ActiveRuntimeState,
     settings: DevxSettings,
+    initialSessionId: String = "",
+    onSessionSelected: (String) -> Unit = {},
     onOpenModels: () -> Unit,
     onPreviewHtml: (String) -> Unit,
     onAudit: (action: String, category: String, detail: String, outcome: String) -> Unit
@@ -126,11 +128,14 @@ fun ChatScreen(
             withContext(Dispatchers.IO) { db.chatDao().upsertSession(first) }
             sessions = listOf(first)
             activeSessionId = first.id
+            onSessionSelected(first.id)
             messages = emptyList()
         } else {
             sessions = list
-            val targetId = selectId ?: activeSessionId ?: list.first().id
+            val remembered = initialSessionId.takeIf { id -> id.isNotBlank() && list.any { it.id == id } }
+            val targetId = selectId ?: activeSessionId ?: remembered ?: list.first().id
             activeSessionId = targetId
+            onSessionSelected(targetId)
             messages = withContext(Dispatchers.IO) { db.chatDao().getMessages(targetId) }
         }
     }
@@ -293,6 +298,7 @@ fun ChatScreen(
                                 .border(1.dp, if (active) DevxColors.AccentBlueLight else DevxColors.Border, RoundedCornerShape(8.dp))
                                 .clickable {
                                     activeSessionId = sess.id
+                                    onSessionSelected(sess.id)
                                     scope.launch {
                                         messages = withContext(Dispatchers.IO) { db.chatDao().getMessages(sess.id) }
                                     }

@@ -134,13 +134,20 @@ export function ProjectsView({
 
   // Autonomous Agent Left Column
   const [agentPrompt, setAgentPrompt] = useState('');
-  const [activeRun, setActiveRun] = useState<AgentRun | null>(null);
+  const [promptMode, setPromptMode] = useState<'auto' | 'edit'>('auto');
   const [agentBusy, setAgentBusy] = useState(false);
-  const [thoughtExpanded, setThoughtExpanded] = useState(true);
-  const [stepsExpanded, setStepsExpanded] = useState(false);
+  const [liveActivityStep, setLiveActivityStep] = useState<string | null>(null);
+  const [expandedThoughts, setExpandedThoughts] = useState<Record<string, boolean>>({});
+  const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
 
   const activeTab = tabs.find((t) => t.path === activePath) ?? null;
   const activeProject = projects.find((p) => p.id === selectedProjectId) ?? null;
+
+  // All saved build/edit turns for the selected project in chronological order
+  const projectRuns = agentRuns
+    .filter((r) => (r.projectId || 'devx-ai-android') === selectedProjectId)
+    .slice()
+    .reverse();
 
   const loadTree = useCallback(async (pid: string) => {
     const nodes = await apiFetch<FileNode[]>(`/api/projects/${encodeURIComponent(pid)}/tree`);
@@ -211,11 +218,15 @@ export function ProjectsView({
     setPreviewViewport(isWebOnly ? 'desktop' : 'mobile');
   }, [activeProject?.id, activeProject?.target]);
 
+  // Default to latest turn's Thought expanded when project history changes
   useEffect(() => {
-    if (!activeRun && agentRuns.length > 0) {
-      setActiveRun(agentRuns[0]);
+    const latest = projectRuns[projectRuns.length - 1];
+    if (latest) {
+      setExpandedThoughts((prev) =>
+        latest.id in prev ? prev : { ...prev, [latest.id]: true },
+      );
     }
-  }, [agentRuns, activeRun]);
+  }, [projectRuns.length, selectedProjectId]);
 
   const openFile = async (relPath: string, overrideProjectId?: string) => {
     const targetPid = overrideProjectId || selectedProjectId;
@@ -378,13 +389,22 @@ export function ProjectsView({
     e.preventDefault();
     if (!agentPrompt.trim() || agentBusy) return;
     setAgentBusy(true);
+    setLiveActivityStep(
+      promptMode === 'edit'
+        ? `Analyzing "${selectedProjectId}" and planning live file edits...`
+        : 'Thinking & analyzing workspace requirements...',
+    );
     try {
       const run = await apiFetch<AgentRun>('/api/agent/plan', {
         method: 'POST',
-        body: JSON.stringify({ prompt: agentPrompt.trim(), projectId: selectedProjectId }),
+        body: JSON.stringify({
+          prompt: agentPrompt.trim(),
+          projectId: selectedProjectId,
+          mode: promptMode,
+        }),
       });
-      setActiveRun(run);
       setAgentPrompt('');
+      setExpandedThoughts((prev) => ({ ...prev, [run.id]: true }));
       await onRefreshAgentRuns();
       await onRefreshProjects();
       if (run.projectId && run.projectId !== selectedProjectId && run.status === 'completed') {
@@ -398,19 +418,25 @@ export function ProjectsView({
     } catch (err) {
       setStatusMessage(err instanceof Error ? err.message : 'Agent error');
     } finally {
+      setLiveActivityStep(null);
       setAgentBusy(false);
     }
   };
 
-  const handleAgentDecision = async (approve: boolean) => {
-    if (!activeRun || agentBusy) return;
+  const handleAgentDecision = async (runId: string, approve: boolean) => {
+    if (agentBusy) return;
     setAgentBusy(true);
+    setLiveActivityStep(
+      approve
+        ? 'Creating & editing workspace files, committing Git history, and refreshing Live Preview...'
+        : 'Recording decision...',
+    );
     try {
       const updated = await apiFetch<AgentRun>(
-        `/api/agent/runs/${encodeURIComponent(activeRun.id)}/${approve ? 'approve' : 'deny'}`,
+        `/api/agent/runs/${encodeURIComponent(runId)}/${approve ? 'approve' : 'deny'}`,
         { method: 'POST' },
       );
-      setActiveRun(updated);
+      setExpandedThoughts((prev) => ({ ...prev, [updated.id]: true }));
       await onRefreshAgentRuns();
       await onRefreshProjects();
       if (approve && updated.projectId) {
@@ -418,13 +444,15 @@ export function ProjectsView({
         await loadTree(updated.projectId);
         await loadPreview(updated.projectId);
         await loadWorkflow(updated.projectId);
-        // Automatically reveal the live Preview tab for created apps!
+        // Automatically reveal the live Preview tab for created/edited apps!
         setStudioTab('preview');
+        const fileCount = updated.changedFiles?.length ?? 0;
         setStatusMessage(
-          `Built "${updated.projectId}" — live Preview and Android APK workflow are ready.`,
+          `Updated "${updated.projectId}" (${fileCount} file${fileCount === 1 ? '' : 's'} created/edited) — live Preview refreshed.`,
         );
       }
     } finally {
+      setLiveActivityStep(null);
       setAgentBusy(false);
     }
   };
@@ -593,38 +621,23 @@ export function ProjectsView({
             </button>
           </div>
 
-          {/* Agent Conversation & Execution Timeline */}
-          <div className="max-h-[340px] flex-1 space-y-3 overflow-y-auto p-3.5 lg:max-h-none">
+          {/* Agent Conversation & Persistent Multi-Turn Execution History */}
+          <div className="max-h-[360px] flex-1 space-y-3 overflow-y-auto p-3.5 lg:max-h-none">
             <div className="flex items-center justify-between text-xs">
               <div className="flex items-center gap-1.5 font-medium text-[#E3E3E3]">
                 <Bot className="h-4 w-4 text-[#8AB4F8]" />
-                <span>Autonomous App Builder</span>
+                <span>Project Build History</span>
               </div>
-              {agentRuns.length > 1 && (
-                <select
-                  aria-label="Select previous agent run"
-                  value={activeRun?.id ?? ''}
-                  onChange={(e) => {
-                    const found = agentRuns.find((r) => r.id === e.target.value);
-                    if (found) setActiveRun(found);
-                  }}
-                  className="max-w-[140px] rounded border border-[#2E3033] bg-[#131314] px-2 py-0.5 font-mono text-[11px] text-[#9AA0A6]"
-                >
-                  {agentRuns.slice(0, 8).map((r) => (
-                    <option key={r.id} value={r.id}>
-                      {r.prompt.slice(0, 24)}
-                    </option>
-                  ))}
-                </select>
-              )}
+              <span className="font-mono text-[11px] text-[#9AA0A6]">
+                {projectRuns.length} saved {projectRuns.length === 1 ? 'turn' : 'turns'}
+              </span>
             </div>
 
-            {!activeRun ? (
+            {projectRuns.length === 0 ? (
               <div className="space-y-3 pt-1">
                 <p className="text-xs leading-relaxed text-[#9AA0A6]">
-                  Describe an Android, Web, or Python app to build. DEVX AI scaffolds real files,
-                  renders the app live in the Preview tab, and automatically adds a verified Node 24
-                  Android APK GitHub workflow.
+                  Describe a new app or an edit for <strong className="text-[#E3E3E3]">{selectedProjectId}</strong>.
+                  Every turn, thought, created/edited file, and execution is saved automatically so you can continue right where you left off.
                 </p>
                 <div className="space-y-1.5">
                   {STUDIO_PROMPTS.map((sample) => (
@@ -641,241 +654,273 @@ export function ProjectsView({
                 </div>
               </div>
             ) : (
-              <div className="space-y-3">
-                {/* User Prompt Bubble */}
-                <div className="rounded-2xl border border-[#2E3033] bg-[#1E1F20] p-3">
-                  <div className="flex items-center justify-between font-mono text-[11px] text-[#9AA0A6]">
-                    <span>{activeRun.intent}</span>
-                    <span
-                      className={
-                        activeRun.status === 'awaiting_approval'
-                          ? 'text-amber-400'
-                          : activeRun.status === 'completed'
-                            ? 'text-emerald-400'
-                            : 'text-[#8AB4F8]'
-                      }
+              <div className="space-y-4">
+                {projectRuns.map((run, turnIdx) => {
+                  const isThoughtOpen = Boolean(expandedThoughts[run.id]);
+                  const isStepsOpen = Boolean(expandedSteps[run.id]);
+                  return (
+                    <div
+                      key={run.id}
+                      className="space-y-2.5 border-b border-[#2E3033] pb-4 last:border-b-0 last:pb-0"
                     >
-                      {activeRun.status.replace('_', ' ')}
-                    </span>
-                  </div>
-                  <p className="mt-1.5 text-xs font-medium leading-relaxed text-[#E3E3E3]">
-                    {activeRun.prompt}
-                  </p>
-                </div>
+                      {/* User Prompt Bubble */}
+                      <div className="rounded-2xl border border-[#2E3033] bg-[#1E1F20] p-3">
+                        <div className="flex items-center justify-between font-mono text-[11px] text-[#9AA0A6]">
+                          <span>
+                            Turn #{turnIdx + 1} · {run.intent === 'scaffold_project' ? 'new app' : 'project edit'}
+                          </span>
+                          <span
+                            className={
+                              run.status === 'awaiting_approval'
+                                ? 'text-amber-400'
+                                : run.status === 'completed'
+                                  ? 'text-emerald-400'
+                                  : 'text-[#8AB4F8]'
+                            }
+                          >
+                            {run.status.replace('_', ' ')}
+                          </span>
+                        </div>
+                        <p className="mt-1.5 text-xs font-medium leading-relaxed text-[#E3E3E3]">
+                          {run.prompt}
+                        </p>
+                      </div>
 
-                {/* Permission Gate */}
-                {activeRun.status === 'awaiting_approval' && (
-                  <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
-                    <div className="flex items-center gap-2 font-semibold text-amber-200">
-                      <ShieldAlert className="h-4 w-4 shrink-0 text-amber-400" />
-                      <span>Approve Workspace Action</span>
-                    </div>
-                    <p className="mt-1.5 leading-relaxed text-amber-100/90">
-                      {activeRun.steps.find((s) => s.requiresPermission)?.permissionReason ??
-                        'Approve to generate project files, interactive Preview, and Android APK GitHub workflow.'}
-                    </p>
-                    <div className="mt-3 flex items-center gap-2">
-                      <button
-                        type="button"
-                        disabled={agentBusy}
-                        onClick={() => handleAgentDecision(true)}
-                        className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-[#1A73E8] px-3.5 py-1.5 font-medium text-white hover:bg-[#1B66C9]"
-                      >
-                        <Check className="h-3.5 w-3.5" />
-                        <span>Approve & Build</span>
-                      </button>
-                      <button
-                        type="button"
-                        disabled={agentBusy}
-                        onClick={() => handleAgentDecision(false)}
-                        className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-[#3C4043] bg-[#1E1F20] px-3 py-1.5 font-medium text-[#E3E3E3] hover:bg-[#282A2C]"
-                      >
-                        <X className="h-3.5 w-3.5" />
-                        <span>Deny</span>
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {/* Expandable Thought Accordion (Google AI Studio Build style) */}
-                {activeRun.thoughtSummary && (
-                  <div className="rounded-xl border border-[#2E3033] bg-[#131314]">
-                    <button
-                      type="button"
-                      aria-expanded={thoughtExpanded}
-                      onClick={() => setThoughtExpanded((v) => !v)}
-                      className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs font-medium text-[#C4C7C5] hover:text-white"
-                    >
-                      <span className="flex items-center gap-1.5">
-                        <Brain className="h-3.5 w-3.5 text-[#8AB4F8]" />
-                        <span>Thought</span>
-                      </span>
-                      {thoughtExpanded ? (
-                        <ChevronDown className="h-3.5 w-3.5 text-[#757B82]" />
-                      ) : (
-                        <ChevronRight className="h-3.5 w-3.5 text-[#757B82]" />
+                      {/* Permission Gate */}
+                      {run.status === 'awaiting_approval' && (
+                        <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
+                          <div className="flex items-center gap-2 font-semibold text-amber-200">
+                            <ShieldAlert className="h-4 w-4 shrink-0 text-amber-400" />
+                            <span>Approve Workspace Action</span>
+                          </div>
+                          <p className="mt-1.5 leading-relaxed text-amber-100/90">
+                            {run.steps.find((s) => s.requiresPermission)?.permissionReason ??
+                              'Approve to write project files, update live Preview, and commit local Git snapshot.'}
+                          </p>
+                          <div className="mt-3 flex items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={agentBusy}
+                              onClick={() => handleAgentDecision(run.id, true)}
+                              className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg bg-[#1A73E8] px-3.5 py-1.5 font-medium text-white hover:bg-[#1B66C9]"
+                            >
+                              <Check className="h-3.5 w-3.5" />
+                              <span>Approve & Apply</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={agentBusy}
+                              onClick={() => handleAgentDecision(run.id, false)}
+                              className="inline-flex min-h-[36px] items-center gap-1 rounded-lg border border-[#3C4043] bg-[#1E1F20] px-3 py-1.5 font-medium text-[#E3E3E3] hover:bg-[#282A2C]"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                              <span>Deny</span>
+                            </button>
+                          </div>
+                        </div>
                       )}
-                    </button>
-                    {thoughtExpanded && (
-                      <p className="border-t border-[#2E3033] px-3 py-2.5 text-[11.5px] leading-relaxed text-[#9AA0A6]">
-                        {activeRun.thoughtSummary}
-                      </p>
-                    )}
-                  </div>
-                )}
 
-                {/* Created / Edited Files List (clickable to jump to Code tab) */}
-                {activeRun.changedFiles && activeRun.changedFiles.length > 0 && (
-                  <div className="rounded-xl border border-[#2E3033] bg-[#131314] p-2.5">
-                    <div className="mb-2 flex items-center justify-between px-1 text-[11px] font-semibold text-[#E3E3E3]">
-                      <span className="flex items-center gap-1.5">
-                        <FileCode2 className="h-3.5 w-3.5 text-[#8AB4F8]" />
-                        <span>Files Created & Edited ({activeRun.changedFiles.length})</span>
-                      </span>
-                      <span className="font-mono text-[10px] text-[#757B82]">Click to view</span>
-                    </div>
-                    <ul className="space-y-1">
-                      {activeRun.changedFiles.map((file) => (
-                        <li key={file.path}>
+                      {/* Expandable Thought Accordion */}
+                      {run.thoughtSummary && (
+                        <div className="rounded-xl border border-[#2E3033] bg-[#131314]">
                           <button
                             type="button"
-                            onClick={() => openFile(file.path, activeRun.projectId ?? undefined)}
-                            className="flex w-full items-center justify-between gap-2 rounded-lg border border-transparent bg-[#1E1F20] px-2.5 py-1.5 text-left text-[11.5px] transition-colors hover:border-[#3C4043] hover:bg-[#282A2C]"
+                            aria-expanded={isThoughtOpen}
+                            onClick={() =>
+                              setExpandedThoughts((prev) => ({
+                                ...prev,
+                                [run.id]: !prev[run.id],
+                              }))
+                            }
+                            className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs font-medium text-[#C4C7C5] hover:text-white"
                           >
-                            <span className="flex min-w-0 items-center gap-1.5">
-                              <span
-                                className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-medium ${
-                                  file.action === 'created'
-                                    ? 'bg-emerald-500/15 text-emerald-300'
-                                    : 'bg-blue-500/15 text-[#8AB4F8]'
-                                }`}
-                              >
-                                {file.action === 'created' ? 'Created' : 'Edited'}
-                              </span>
-                              <span className="truncate font-mono text-[#E3E3E3]">{file.path}</span>
+                            <span className="flex items-center gap-1.5">
+                              <Brain className="h-3.5 w-3.5 text-[#8AB4F8]" />
+                              <span>Thought</span>
                             </span>
-                            <span className="shrink-0 font-mono text-[10.5px] text-emerald-400">
-                              +{file.linesAdded}
-                            </span>
-                          </button>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-
-                {/* Executed Actions Feed */}
-                {activeRun.executions && activeRun.executions.length > 0 && (
-                  <div className="rounded-xl border border-[#2E3033] bg-[#131314] p-2.5">
-                    <div className="mb-2 flex items-center gap-1.5 px-1 text-[11px] font-semibold text-[#E3E3E3]">
-                      <Terminal className="h-3.5 w-3.5 text-[#8AB4F8]" />
-                      <span>Executions</span>
-                    </div>
-                    <ul className="space-y-1.5">
-                      {activeRun.executions.map((exec, idx) => (
-                        <li
-                          key={`${exec.title}-${idx}`}
-                          className="rounded-lg bg-[#1E1F20] px-2.5 py-2 text-[11.5px]"
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="font-medium text-[#E3E3E3]">{exec.title}</span>
-                            {exec.status === 'error' ? (
-                              <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-red-400" />
+                            {isThoughtOpen ? (
+                              <ChevronDown className="h-3.5 w-3.5 text-[#757B82]" />
                             ) : (
-                              <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                              <ChevronRight className="h-3.5 w-3.5 text-[#757B82]" />
                             )}
-                          </div>
-                          <p className="mt-0.5 break-all font-mono text-[10.5px] text-[#9AA0A6]">
-                            {exec.detail}
-                          </p>
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-
-                {/* Collapsible 10-Step Plan Timeline */}
-                <div className="rounded-xl border border-[#2E3033] bg-[#131314]">
-                  <button
-                    type="button"
-                    aria-expanded={stepsExpanded}
-                    onClick={() => setStepsExpanded((v) => !v)}
-                    className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs font-medium text-[#9AA0A6] hover:text-white"
-                  >
-                    <span>
-                      10-Step Agent Pipeline (
-                      {activeRun.steps.filter((s) => s.status === 'completed').length}/
-                      {activeRun.steps.length})
-                    </span>
-                    {stepsExpanded ? (
-                      <ChevronDown className="h-3.5 w-3.5" />
-                    ) : (
-                      <ChevronRight className="h-3.5 w-3.5" />
-                    )}
-                  </button>
-                  {stepsExpanded && (
-                    <ol className="space-y-1.5 border-t border-[#2E3033] p-2">
-                      {activeRun.steps.map((step) => (
-                        <li
-                          key={step.index}
-                          className="rounded-lg border border-[#2E3033] bg-[#18191B] p-2 text-xs"
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="font-medium text-[#E3E3E3]">
-                              {step.index}. {step.phase} · {step.role}
-                            </span>
-                            <span
-                              className={`font-mono text-[11px] ${
-                                step.status === 'completed'
-                                  ? 'text-emerald-400'
-                                  : step.status === 'awaiting_approval'
-                                    ? 'text-amber-400'
-                                    : step.status === 'failed'
-                                      ? 'text-red-400'
-                                      : 'text-[#757B82]'
-                              }`}
-                            >
-                              {step.status.replace('_', ' ')}
-                            </span>
-                          </div>
-                          <p className="mt-0.5 text-[#9AA0A6]">{step.title}</p>
-                          {step.output && (
-                            <p className="mt-1.5 rounded-lg bg-[#1E1F20] p-2 font-mono text-[11px] text-[#C4C7C5]">
-                              {step.output}
+                          </button>
+                          {isThoughtOpen && (
+                            <p className="border-t border-[#2E3033] px-3 py-2.5 text-[11.5px] leading-relaxed text-[#9AA0A6]">
+                              {run.thoughtSummary}
                             </p>
                           )}
-                        </li>
-                      ))}
-                    </ol>
-                  )}
-                </div>
+                        </div>
+                      )}
 
-                {activeRun.finalReport && (
-                  <div className="rounded-xl border border-[#2E3033] bg-[#1E1F20] p-3 text-xs text-[#E3E3E3]">
-                    <p className="mb-1 font-semibold text-[#8AB4F8]">Build Summary</p>
-                    <p className="whitespace-pre-wrap leading-relaxed">{activeRun.finalReport}</p>
-                    {activeRun.status === 'completed' && activeRun.projectId && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          onSelectProject(activeRun.projectId!);
-                          loadPreview(activeRun.projectId!).catch(() => undefined);
-                          setStudioTab('preview');
-                        }}
-                        className="mt-2.5 inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-[#1A73E8] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#1B66C9]"
-                      >
-                        <Eye className="h-3.5 w-3.5" />
-                        <span>Open Live Preview ({activeRun.projectId})</span>
-                      </button>
-                    )}
-                  </div>
-                )}
+                      {/* Created / Edited Files List (clickable to jump to Code tab) */}
+                      {run.changedFiles && run.changedFiles.length > 0 && (
+                        <div className="rounded-xl border border-[#2E3033] bg-[#131314] p-2.5">
+                          <div className="mb-2 flex items-center justify-between px-1 text-[11px] font-semibold text-[#E3E3E3]">
+                            <span className="flex items-center gap-1.5">
+                              <FileCode2 className="h-3.5 w-3.5 text-[#8AB4F8]" />
+                              <span>Files Created & Edited ({run.changedFiles.length})</span>
+                            </span>
+                            <span className="font-mono text-[10px] text-[#757B82]">Click to view</span>
+                          </div>
+                          <ul className="space-y-1">
+                            {run.changedFiles.map((file) => (
+                              <li key={`${run.id}-${file.path}`}>
+                                <button
+                                  type="button"
+                                  onClick={() => openFile(file.path, run.projectId ?? undefined)}
+                                  className="flex w-full items-center justify-between gap-2 rounded-lg border border-transparent bg-[#1E1F20] px-2.5 py-1.5 text-left text-[11.5px] transition-colors hover:border-[#3C4043] hover:bg-[#282A2C]"
+                                >
+                                  <span className="flex min-w-0 items-center gap-1.5">
+                                    <span
+                                      className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-medium ${
+                                        file.action === 'created'
+                                          ? 'bg-emerald-500/15 text-emerald-300'
+                                          : 'bg-blue-500/15 text-[#8AB4F8]'
+                                      }`}
+                                    >
+                                      {file.action === 'created' ? 'Created' : 'Edited'}
+                                    </span>
+                                    <span className="truncate font-mono text-[#E3E3E3]">{file.path}</span>
+                                  </span>
+                                  <span className="shrink-0 font-mono text-[10.5px] text-emerald-400">
+                                    +{file.linesAdded}
+                                  </span>
+                                </button>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+
+                      {/* Executed Actions Feed */}
+                      {run.executions && run.executions.length > 0 && (
+                        <div className="rounded-xl border border-[#2E3033] bg-[#131314] p-2.5">
+                          <div className="mb-2 flex items-center gap-1.5 px-1 text-[11px] font-semibold text-[#E3E3E3]">
+                            <Terminal className="h-3.5 w-3.5 text-[#8AB4F8]" />
+                            <span>Executions</span>
+                          </div>
+                          <ul className="space-y-1.5">
+                            {run.executions.map((exec, idx) => (
+                              <li
+                                key={`${run.id}-${exec.title}-${idx}`}
+                                className="rounded-lg bg-[#1E1F20] px-2.5 py-2 text-[11.5px]"
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-medium text-[#E3E3E3]">{exec.title}</span>
+                                  {exec.status === 'error' ? (
+                                    <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-red-400" />
+                                  ) : (
+                                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                                  )}
+                                </div>
+                                <p className="mt-0.5 break-all font-mono text-[10.5px] text-[#9AA0A6]">
+                                  {exec.detail}
+                                </p>
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+
+                      {/* Collapsible 10-Step Plan Timeline */}
+                      <div className="rounded-xl border border-[#2E3033] bg-[#131314]">
+                        <button
+                          type="button"
+                          aria-expanded={isStepsOpen}
+                          onClick={() =>
+                            setExpandedSteps((prev) => ({
+                              ...prev,
+                              [run.id]: !prev[run.id],
+                            }))
+                          }
+                          className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left text-xs font-medium text-[#9AA0A6] hover:text-white"
+                        >
+                          <span>
+                            10-Step Agent Pipeline (
+                            {run.steps.filter((s) => s.status === 'completed').length}/
+                            {run.steps.length})
+                          </span>
+                          {isStepsOpen ? (
+                            <ChevronDown className="h-3.5 w-3.5" />
+                          ) : (
+                            <ChevronRight className="h-3.5 w-3.5" />
+                          )}
+                        </button>
+                        {isStepsOpen && (
+                          <ol className="space-y-1.5 border-t border-[#2E3033] p-2">
+                            {run.steps.map((step) => (
+                              <li
+                                key={step.index}
+                                className="rounded-lg border border-[#2E3033] bg-[#18191B] p-2 text-xs"
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-medium text-[#E3E3E3]">
+                                    {step.index}. {step.phase} · {step.role}
+                                  </span>
+                                  <span
+                                    className={`font-mono text-[11px] ${
+                                      step.status === 'completed'
+                                        ? 'text-emerald-400'
+                                        : step.status === 'awaiting_approval'
+                                          ? 'text-amber-400'
+                                          : step.status === 'failed'
+                                            ? 'text-red-400'
+                                            : 'text-[#757B82]'
+                                    }`}
+                                  >
+                                    {step.status.replace('_', ' ')}
+                                  </span>
+                                </div>
+                                <p className="mt-0.5 text-[#9AA0A6]">{step.title}</p>
+                                {step.output && (
+                                  <p className="mt-1.5 rounded-lg bg-[#1E1F20] p-2 font-mono text-[11px] text-[#C4C7C5]">
+                                    {step.output}
+                                  </p>
+                                )}
+                              </li>
+                            ))}
+                          </ol>
+                        )}
+                      </div>
+
+                      {run.finalReport && (
+                        <div className="rounded-xl border border-[#2E3033] bg-[#1E1F20] p-3 text-xs text-[#E3E3E3]">
+                          <p className="mb-1 font-semibold text-[#8AB4F8]">Build Summary</p>
+                          <p className="whitespace-pre-wrap leading-relaxed">{run.finalReport}</p>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Live Activity Progress Card while agent is writing/editing files */}
+            {agentBusy && liveActivityStep && (
+              <div className="rounded-xl border border-[#3C4043] bg-[#1E1F20] p-3 text-xs">
+                <div className="flex items-center gap-2 font-medium text-[#8AB4F8]">
+                  <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                  <span>Live Workspace Activity</span>
+                </div>
+                <p className="mt-1 text-[11.5px] text-[#9AA0A6]">{liveActivityStep}</p>
               </div>
             )}
           </div>
 
           {/* Bottom Google AI Studio Prompt Composer */}
           <form onSubmit={handleRunAgent} className="border-t border-[#2E3033] bg-[#18191B] p-3">
+            <div className="mb-2 flex items-center justify-between gap-2 text-[11px]">
+              <span className="truncate text-[#9AA0A6]">
+                Continuing: <strong className="font-mono text-[#E3E3E3]">{selectedProjectId}</strong>
+              </span>
+              <button
+                type="button"
+                onClick={() => setPromptMode((m) => (m === 'edit' ? 'auto' : 'edit'))}
+                className="shrink-0 rounded-md border border-[#3C4043] bg-[#1E1F20] px-2 py-0.5 font-medium text-[#8AB4F8] hover:bg-[#282A2C]"
+              >
+                {promptMode === 'edit' ? 'Mode: Edit Current' : 'Mode: Auto (Edit / New)'}
+              </button>
+            </div>
             <div className="rounded-2xl border border-[#3C4043] bg-[#1E1F20] p-2.5 transition-colors focus-within:border-[#8AB4F8]">
               <textarea
                 rows={2}
@@ -889,7 +934,7 @@ export function ProjectsView({
                     }
                   }
                 }}
-                placeholder="Describe an app to build or edit (e.g. Build a fitness tracker Android app)..."
+                placeholder={`Continue editing ${selectedProjectId} (e.g. "Add search filter bar") or create a new app...`}
                 aria-label="Autonomous app builder prompt"
                 className="w-full resize-none bg-transparent text-xs leading-relaxed text-[#E3E3E3] placeholder-[#757B82] focus:outline-none"
               />
@@ -897,11 +942,11 @@ export function ProjectsView({
                 <button
                   type="button"
                   onClick={() =>
-                    setAgentPrompt('Create a professional video editing application.')
+                    setAgentPrompt('Add a live search filter bar to this project')
                   }
                   className="truncate text-left text-[11px] text-[#9AA0A6] hover:text-[#8AB4F8]"
                 >
-                  Try: Video editor app
+                  Try: Add search filter
                 </button>
                 <button
                   type="submit"
@@ -910,7 +955,7 @@ export function ProjectsView({
                   className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full bg-[#1A73E8] px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-[#1B66C9] disabled:opacity-40 whitespace-nowrap shrink-0"
                 >
                   <ArrowUp className="h-3.5 w-3.5" />
-                  <span>{agentBusy ? 'Building...' : 'Build'}</span>
+                  <span>{agentBusy ? 'Working...' : 'Run'}</span>
                 </button>
               </div>
             </div>

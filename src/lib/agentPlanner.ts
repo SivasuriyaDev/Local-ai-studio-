@@ -137,7 +137,7 @@ export function buildProjectScaffoldFromPrompt(prompt: string): ScaffoldPlan {
         },
         {
           path: 'gradle/wrapper/gradle-wrapper.properties',
-          content: `distributionBase=GRADLE_USER_HOME\ndistributionPath=wrapper/dists\ndistributionUrl=https\\://services.gradle.org/distributions/gradle-8.11.1-bin.zip\nzipStoreBase=GRADLE_USER_HOME\nzipStorePath=wrapper/dists\n`,
+          content: `distributionBase=GRADLE_USER_HOME\ndistributionPath=wrapper/dists\ndistributionUrl=https\\://services.gradle.org/distributions/gradle-8.13-bin.zip\nzipStoreBase=GRADLE_USER_HOME\nzipStorePath=wrapper/dists\n`,
         },
         {
           path: 'preview/index.html',
@@ -731,7 +731,7 @@ function buildDomainPreviewHtml(slugBase: string, prompt: string, target: Projec
       },
       {
         path: 'build.gradle.kts',
-        content: `plugins {\n    id("com.android.application") version "8.7.2" apply false\n    id("org.jetbrains.kotlin.android") version "2.0.21" apply false\n    id("org.jetbrains.kotlin.plugin.compose") version "2.0.21" apply false\n}\n`,
+        content: `plugins {\n    id("com.android.application") version "8.9.1" apply false\n    id("org.jetbrains.kotlin.android") version "2.0.21" apply false\n    id("org.jetbrains.kotlin.plugin.compose") version "2.0.21" apply false\n}\n`,
       },
       {
         path: 'app/proguard-rules.pro',
@@ -755,7 +755,7 @@ function buildDomainPreviewHtml(slugBase: string, prompt: string, target: Projec
       },
       {
         path: 'gradle/wrapper/gradle-wrapper.properties',
-        content: `distributionBase=GRADLE_USER_HOME\ndistributionPath=wrapper/dists\ndistributionUrl=https\\://services.gradle.org/distributions/gradle-8.11.1-bin.zip\nzipStoreBase=GRADLE_USER_HOME\nzipStorePath=wrapper/dists\n`,
+        content: `distributionBase=GRADLE_USER_HOME\ndistributionPath=wrapper/dists\ndistributionUrl=https\\://services.gradle.org/distributions/gradle-8.13-bin.zip\nzipStoreBase=GRADLE_USER_HOME\nzipStorePath=wrapper/dists\n`,
       },
       {
         path: '.github/workflows/build-android-apk.yml',

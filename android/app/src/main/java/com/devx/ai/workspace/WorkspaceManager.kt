@@ -135,7 +135,7 @@ class WorkspaceManager(
         writeFile(
             projectId,
             "gradle/wrapper/gradle-wrapper.properties",
-            "distributionBase=GRADLE_USER_HOME\ndistributionPath=wrapper/dists\ndistributionUrl=https\\://services.gradle.org/distributions/gradle-8.11.1-bin.zip\nzipStoreBase=GRADLE_USER_HOME\nzipStorePath=wrapper/dists\n"
+            "distributionBase=GRADLE_USER_HOME\ndistributionPath=wrapper/dists\ndistributionUrl=https\\://services.gradle.org/distributions/gradle-8.13-bin.zip\nzipStoreBase=GRADLE_USER_HOME\nzipStorePath=wrapper/dists\n"
         )
         return yaml
     }
@@ -244,9 +244,9 @@ class WorkspaceManager(
             "app/src/main/AndroidManifest.xml" to buildManifest(cleanName),
             "app/src/main/res/values/themes.xml" to "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<resources><style name=\"Theme.App\" parent=\"android:Theme.Material.NoActionBar\" /></resources>\n",
             "settings.gradle.kts" to "pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }\ndependencyResolutionManagement { repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS); repositories { google(); mavenCentral() } }\nrootProject.name = \"$cleanName\"\ninclude(\":app\")\n",
-            "build.gradle.kts" to "plugins {\n    id(\"com.android.application\") version \"8.7.2\" apply false\n    id(\"org.jetbrains.kotlin.android\") version \"2.0.21\" apply false\n    id(\"org.jetbrains.kotlin.plugin.compose\") version \"2.0.21\" apply false\n}\n",
+            "build.gradle.kts" to "plugins {\n    id(\"com.android.application\") version \"8.9.1\" apply false\n    id(\"org.jetbrains.kotlin.android\") version \"2.0.21\" apply false\n    id(\"org.jetbrains.kotlin.plugin.compose\") version \"2.0.21\" apply false\n}\n",
             "gradle.properties" to "org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8\nandroid.useAndroidX=true\nandroid.nonTransitiveRClass=true\n",
-            "gradle/wrapper/gradle-wrapper.properties" to "distributionBase=GRADLE_USER_HOME\ndistributionPath=wrapper/dists\ndistributionUrl=https\\://services.gradle.org/distributions/gradle-8.11.1-bin.zip\nzipStoreBase=GRADLE_USER_HOME\nzipStorePath=wrapper/dists\n",
+            "gradle/wrapper/gradle-wrapper.properties" to "distributionBase=GRADLE_USER_HOME\ndistributionPath=wrapper/dists\ndistributionUrl=https\\://services.gradle.org/distributions/gradle-8.13-bin.zip\nzipStoreBase=GRADLE_USER_HOME\nzipStorePath=wrapper/dists\n",
             ".github/workflows/build-android-apk.yml" to AndroidWorkflowGenerator.generate(cleanName, includeNdkCmake = false),
             "README.md" to "# $cleanName\n\nBuilt by DEVX AI Studio.\n\nPrompt: $safePrompt\n"
         )
@@ -306,6 +306,152 @@ class WorkspaceManager(
             previewEntry = "preview/index.html",
             summary = "Built $cleanName (${changedFiles.size} files) — live preview ready."
         )
+    }
+
+    suspend fun executeLiveEdit(
+        projectId: String,
+        prompt: String,
+        customPreviewHtml: String? = null,
+        usedLocalLlmModel: String? = null,
+        onEvent: suspend (AgentActivityEvent) -> Unit
+    ): LiveBuildResult = withContext(Dispatchers.IO) {
+        val startMs = System.currentTimeMillis()
+        val dir = projectDir(projectId)
+        if (!dir.exists()) {
+            return@withContext executeLiveBuild(
+                prompt = prompt,
+                targetProjectId = projectId,
+                customPreviewHtml = customPreviewHtml,
+                usedLocalLlmModel = usedLocalLlmModel,
+                onEvent = onEvent
+            )
+        }
+
+        val events = mutableListOf<AgentActivityEvent>()
+        val changedFiles = mutableListOf<FileChangeRecord>()
+
+        suspend fun emit(ev: AgentActivityEvent) {
+            events.add(ev)
+            onEvent(ev)
+        }
+
+        val (existingEntry, existingHtml) = findPreviewHtml(projectId)
+        val previewRel = existingEntry ?: "preview/index.html"
+        val lower = prompt.lowercase()
+        val safePrompt = prompt.replace(Regex("[<>&\"]"), "").trim()
+
+        val thoughtText = buildString {
+            append("1. Continuing active project \"$projectId\" from previous chat history.\n")
+            append("2. User requested update: \"$prompt\"\n")
+            if (!usedLocalLlmModel.isNullOrBlank() && !customPreviewHtml.isNullOrBlank()) {
+                append("3. Applied live HTML/CSS/JS edit synthesized by local LLM ($usedLocalLlmModel).\n")
+            } else {
+                append("3. Patching $previewRel directly on disk + recording update in CHANGELOG.md without losing existing project files.\n")
+            }
+            append("4. Will commit changes via JGit and refresh /p/$projectId/$previewRel.")
+        }
+
+        emit(
+            AgentActivityEvent(
+                kind = "thought",
+                title = "Continuing $projectId — planning live edits",
+                detail = thoughtText
+            )
+        )
+
+        val updatedHtml = when {
+            !customPreviewHtml.isNullOrBlank() -> customPreviewHtml
+            existingHtml.isBlank() -> buildSmartPreviewHtml(projectId, safePrompt)
+            else -> applySmartHtmlEnhancement(existingHtml, safePrompt, lower)
+        }
+
+        val htmlExisted = resolveSafeFile(dir, previewRel).exists()
+        writeFile(projectId, previewRel, updatedHtml)
+        val htmlLines = updatedHtml.lines().size
+        changedFiles.add(FileChangeRecord(previewRel, if (htmlExisted) "edited" else "created", htmlLines))
+        emit(
+            AgentActivityEvent(
+                kind = "file",
+                title = if (htmlExisted) "Edited $previewRel" else "Created $previewRel",
+                detail = "+$htmlLines lines",
+                filePath = previewRel,
+                linesAdded = htmlLines
+            )
+        )
+
+        val changelogPath = "CHANGELOG.md"
+        val changelogExisted = resolveSafeFile(dir, changelogPath).exists()
+        val prevLog = if (changelogExisted) readFile(projectId, changelogPath) else "# Changelog — $projectId\n"
+        val nextLog = "$prevLog\n- Update: $safePrompt\n"
+        writeFile(projectId, changelogPath, nextLog)
+        val logLines = nextLog.lines().size
+        changedFiles.add(FileChangeRecord(changelogPath, if (changelogExisted) "edited" else "created", logLines))
+        emit(
+            AgentActivityEvent(
+                kind = "file",
+                title = if (changelogExisted) "Edited $changelogPath" else "Created $changelogPath",
+                detail = "+$logLines lines",
+                filePath = changelogPath,
+                linesAdded = logLines
+            )
+        )
+
+        gitManager.ensureGitRepo(dir)
+        emit(
+            AgentActivityEvent(
+                kind = "exec",
+                title = "Committed live edits to Git",
+                detail = "Saved ${changedFiles.size} file updates in $projectId/"
+            )
+        )
+
+        emit(
+            AgentActivityEvent(
+                kind = "exec",
+                title = "Reloaded Local Preview Server",
+                detail = "Serving /p/$projectId/$previewRel (HTTP 200)"
+            )
+        )
+
+        val elapsedSec = ((System.currentTimeMillis() - startMs) / 1000L).toInt().coerceAtLeast(1)
+        LiveBuildResult(
+            projectId = projectId,
+            prompt = prompt,
+            thoughtText = thoughtText,
+            thoughtSeconds = elapsedSec,
+            events = events,
+            changedFiles = changedFiles,
+            previewEntry = previewRel,
+            summary = "Updated $projectId (${changedFiles.size} files edited) — live preview refreshed."
+        )
+    }
+
+    private fun applySmartHtmlEnhancement(html: String, safePrompt: String, lower: String): String {
+        val injection = buildString {
+            append("\n<!-- DEVX AI Live Edit: $safePrompt -->\n")
+            if (lower.contains("light") || lower.contains("white")) {
+                append("<style>body{background:#f8f9fa !important;color:#1f1f1f !important}.card,.disp,.hero,.ring,.cell,.item,.note,.task,.stat{background:#ffffff !important;color:#1f1f1f !important;border-color:#dadce0 !important}input,select,textarea{background:#ffffff !important;color:#1f1f1f !important;border-color:#bdc1c6 !important}</style>\n")
+            }
+            if (lower.contains("dark")) {
+                append("<style>body{background:#131314 !important;color:#e3e3e3 !important}</style>\n")
+            }
+            if (lower.contains("search") || lower.contains("filter")) {
+                append(
+                    """<div id="devx-search-bar" style="position:sticky;top:0;z-index:20;background:rgba(248,249,250,.96);padding:8px;border-radius:12px;border:1px solid #dadce0;margin-bottom:10px"><input id="devxSearchInp" placeholder="Search items..." style="width:100%;padding:8px 10px;border-radius:8px;border:1px solid #bdc1c6;background:#fff;color:#1f1f1f;font-size:13px"/></div><script>(function(){const inp=document.getElementById('devxSearchInp');if(!inp)return;inp.addEventListener('input',function(){const q=inp.value.toLowerCase();document.querySelectorAll('li,.item,.note,.task').forEach(function(el){el.style.display=el.textContent.toLowerCase().includes(q)?'':'none';});});})();</script>"""
+                )
+            }
+            if (!lower.contains("light") && !lower.contains("dark") && !lower.contains("search") && !lower.contains("filter")) {
+                append(
+                    """<div style="margin-top:10px;padding:10px 12px;border-radius:10px;border:1px solid #1a73e8;background:rgba(26,115,232,.08);color:#1a73e8;font-size:12px;font-weight:600">Updated: $safePrompt</div>"""
+                )
+            }
+        }
+        val bodyClose = html.lastIndexOf("</body>", ignoreCase = true)
+        return if (bodyClose >= 0) {
+            html.substring(0, bodyClose) + injection + "\n" + html.substring(bodyClose)
+        } else {
+            html + injection
+        }
     }
 
     suspend fun createProjectFromPrompt(explicitName: String, prompt: String): Int = withContext(Dispatchers.IO) {

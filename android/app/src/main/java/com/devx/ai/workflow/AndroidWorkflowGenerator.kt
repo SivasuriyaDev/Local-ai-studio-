@@ -53,7 +53,7 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-version: '8.11.1'
+          gradle-version: '8.13'
 
       - name: Configure Android SDK (native runner sdkmanager)
         shell: bash
@@ -97,7 +97,7 @@ $ndkLine
         run: |
           set -euo pipefail
           if [ ! -f "./gradlew" ]; then
-            gradle wrapper --gradle-version 8.11.1
+            gradle wrapper --gradle-version 8.13
           fi
           chmod +x ./gradlew
 

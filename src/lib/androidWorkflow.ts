@@ -28,7 +28,7 @@ export interface AndroidWorkflowOptions {
  * 3. Uses pre-installed `$ANDROID_HOME` sdkmanager directly instead of deprecated `android-actions/setup-android@v3`.
  * 4. Auto-detects the Android Gradle project directory (`android`, `.`, or nested `settings.gradle.kts`)
  *    so `cd` never fails with "No such file or directory".
- * 5. Pins Gradle 8.11.1 via `setup-gradle@v6` and auto-bootstraps `./gradlew` + `chmod +x`.
+ * 5. Pins Gradle 8.13 via `setup-gradle@v6` and auto-bootstraps `./gradlew` + `chmod +x`.
  */
 export function generateAndroidApkWorkflowYaml(options: AndroidWorkflowOptions): string {
   const safeName = options.appName.replace(/[^a-zA-Z0-9 ._-]/g, '').trim() || 'Android App';
@@ -73,7 +73,7 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-version: '8.11.1'
+          gradle-version: '8.13'
 
       - name: Configure Android SDK (native runner sdkmanager)
         shell: bash
@@ -124,8 +124,8 @@ ${ndkInstallLine}
         run: |
           set -euo pipefail
           if [ ! -f "./gradlew" ]; then
-            echo "Bootstrapping Gradle wrapper 8.11.1..."
-            gradle wrapper --gradle-version 8.11.1
+            echo "Bootstrapping Gradle wrapper 8.13..."
+            gradle wrapper --gradle-version 8.13
           fi
           chmod +x ./gradlew
 

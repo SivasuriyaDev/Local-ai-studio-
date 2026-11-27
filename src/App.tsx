@@ -6,7 +6,9 @@ import {
   Layers,
   Menu,
   MessageSquare,
+  Moon,
   Settings,
+  Sun,
   Terminal,
   X,
 } from 'lucide-react';
@@ -40,6 +42,8 @@ const NAV_ITEMS: Array<{
 ];
 
 const MOBILE_PRIMARY_TABS: NavSection[] = ['projects', 'chat', 'github', 'home'];
+const LAST_PROJECT_STORAGE_KEY = 'devx_last_project_id';
+const THEME_STORAGE_KEY = 'devx_theme';
 
 export default function App() {
   // Land directly in Google AI Studio Build split workspace with live Preview tab
@@ -47,9 +51,45 @@ export default function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [status, setStatus] = useState<SystemStatus | null>(null);
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
-  const [selectedProjectId, setSelectedProjectId] = useState<string>('devx-ai-android');
+  const [selectedProjectId, setSelectedProjectIdState] = useState<string>(() => {
+    try {
+      return localStorage.getItem(LAST_PROJECT_STORAGE_KEY) || 'devx-ai-android';
+    } catch {
+      return 'devx-ai-android';
+    }
+  });
+  const [darkTheme, setDarkTheme] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(THEME_STORAGE_KEY) === 'dark';
+    } catch {
+      return false;
+    }
+  });
   const [agentRuns, setAgentRuns] = useState<AgentRun[]>([]);
   const [modelState, setModelState] = useState<ActiveModelState>(() => localLlmEngine.getState());
+
+  const setSelectedProjectId = useCallback((id: string) => {
+    setSelectedProjectIdState(id);
+    try {
+      if (id) localStorage.setItem(LAST_PROJECT_STORAGE_KEY, id);
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, []);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (darkTheme) {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, darkTheme ? 'dark' : 'light');
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [darkTheme]);
 
   useEffect(() => {
     return localLlmEngine.subscribe(setModelState);
@@ -63,7 +103,15 @@ export default function App() {
   const refreshProjects = useCallback(async () => {
     const list = await apiFetch<ProjectSummary[]>('/api/projects');
     setProjects(list);
-    setSelectedProjectId((cur) => (list.some((p) => p.id === cur) ? cur : list[0]?.id ?? ''));
+    setSelectedProjectIdState((cur) => {
+      const next = list.some((p) => p.id === cur) ? cur : list[0]?.id ?? '';
+      try {
+        if (next) localStorage.setItem(LAST_PROJECT_STORAGE_KEY, next);
+      } catch {
+        // Ignore storage errors
+      }
+      return next;
+    });
   }, []);
 
   const refreshAgentRuns = useCallback(async () => {
@@ -161,6 +209,25 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setDarkTheme((d) => !d)}
+              aria-label={darkTheme ? 'Switch to Light Theme' : 'Switch to Dark Theme'}
+              title={darkTheme ? 'Switch to Light Theme' : 'Switch to Dark Theme'}
+              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-[#3C4043] bg-[#1E1F20] px-2.5 py-1.5 text-xs font-medium text-[#E3E3E3] transition-colors hover:bg-[#282A2C] whitespace-nowrap shrink-0"
+            >
+              {darkTheme ? (
+                <>
+                  <Sun className="h-3.5 w-3.5 text-[#8AB4F8]" />
+                  <span className="hidden sm:inline">Light</span>
+                </>
+              ) : (
+                <>
+                  <Moon className="h-3.5 w-3.5 text-[#8AB4F8]" />
+                  <span className="hidden sm:inline">Dark</span>
+                </>
+              )}
+            </button>
             {section !== 'models' ? (
               <button
                 type="button"
