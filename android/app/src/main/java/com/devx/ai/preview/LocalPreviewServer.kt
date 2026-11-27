@@ -16,11 +16,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Embedded loopback-only (127.0.0.1) HTTP/1.1 dev server for live on-device app preview.
- * Serves the active project's HTML, CSS, JS, JSON, SVG, images, and WASM directly to WebView
- * and external mobile browsers with Cache-Control: no-store for instant live reloads.
+ * Always binds sockets strictly on a background thread so it can never throw NetworkOnMainThreadException.
  */
 class LocalPreviewServer {
     private val running = AtomicBoolean(false)
+    private val starting = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
     private var acceptThread: Thread? = null
     private var workerPool: ExecutorService? = null
@@ -49,10 +49,41 @@ class LocalPreviewServer {
         }
     }
 
+    /**
+     * Safe non-blocking starter safe to call from anywhere (including UI lifecycle).
+     * Performs all socket binding on a background daemon thread.
+     */
+    fun startAsync(preferredPort: Int = 4173, onReady: ((String) -> Unit)? = null) {
+        if (isRunning()) {
+            onReady?.invoke(getBaseUrl())
+            return
+        }
+        if (!starting.compareAndSet(false, true)) return
+        Thread {
+            try {
+                val ok = startBlocking(preferredPort)
+                if (ok) {
+                    onReady?.invoke(getBaseUrl())
+                }
+            } catch (_: Throwable) {
+                // Never crash app if loopback socket binding is restricted
+            } finally {
+                starting.set(false)
+            }
+        }.apply {
+            isDaemon = true
+            name = "devx-preview-boot"
+            start()
+        }
+    }
+
+    /**
+     * Blocking starter — call ONLY from a background IO thread.
+     */
     @Synchronized
-    fun start(preferredPort: Int = 4173): Boolean {
-        if (running.get() && serverSocket?.isClosed == false) return true
-        val loopback = InetAddress.getByName("127.0.0.1")
+    fun startBlocking(preferredPort: Int = 4173): Boolean {
+        if (running.get() && serverSocket?.isClosed == false && boundPort > 0) return true
+        val loopback = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
         val sock = runCatching { ServerSocket(preferredPort, 50, loopback) }
             .recoverCatching { ServerSocket(0, 50, loopback) }
             .getOrNull() ?: return false
@@ -67,7 +98,7 @@ class LocalPreviewServer {
                 try {
                     val client = sock.accept()
                     workerPool?.execute { handleClient(client) }
-                } catch (_: Exception) {
+                } catch (_: Throwable) {
                     if (!running.get()) break
                 }
             }
@@ -82,6 +113,7 @@ class LocalPreviewServer {
     @Synchronized
     fun stop() {
         running.set(false)
+        starting.set(false)
         runCatching { serverSocket?.close() }
         serverSocket = null
         boundPort = 0
@@ -91,81 +123,79 @@ class LocalPreviewServer {
     }
 
     private fun handleClient(socket: Socket) {
-        socket.use { client ->
-            client.soTimeout = 6000
-            val reader = BufferedReader(InputStreamReader(BufferedInputStream(client.getInputStream()), StandardCharsets.UTF_8))
-            val out = client.getOutputStream()
+        runCatching {
+            socket.use { client ->
+                client.soTimeout = 6000
+                val reader = BufferedReader(InputStreamReader(BufferedInputStream(client.getInputStream()), StandardCharsets.UTF_8))
+                val out = client.getOutputStream()
 
-            val requestLine = reader.readLine() ?: return
-            // Drain HTTP headers
-            while (true) {
-                val line = reader.readLine() ?: break
-                if (line.isEmpty()) break
-            }
+                val requestLine = reader.readLine() ?: return
+                while (true) {
+                    val line = reader.readLine() ?: break
+                    if (line.isEmpty()) break
+                }
 
-            val parts = requestLine.split(' ')
-            if (parts.size < 2) {
-                sendText(out, 400, "Bad Request", "text/plain", "Bad Request")
-                return
-            }
-            val method = parts[0].uppercase()
-            if (method != "GET" && method != "HEAD") {
-                sendText(out, 405, "Method Not Allowed", "text/plain", "Method Not Allowed")
-                return
-            }
+                val parts = requestLine.split(' ')
+                if (parts.size < 2) {
+                    sendText(out, 400, "Bad Request", "text/plain", "Bad Request")
+                    return
+                }
+                val method = parts[0].uppercase()
+                if (method != "GET" && method != "HEAD") {
+                    sendText(out, 405, "Method Not Allowed", "text/plain", "Method Not Allowed")
+                    return
+                }
 
-            val rawTarget = parts[1].substringBefore('?').substringBefore('#')
-            val decodedPath = runCatching {
-                URLDecoder.decode(rawTarget, "UTF-8")
-            }.getOrDefault(rawTarget)
+                val rawTarget = parts[1].substringBefore('?').substringBefore('#')
+                val decodedPath = runCatching {
+                    URLDecoder.decode(rawTarget, "UTF-8")
+                }.getOrDefault(rawTarget)
 
-            val rootDir = activeProjectDir
-            if (rootDir == null || !rootDir.exists() || !rootDir.isDirectory) {
-                sendText(
-                    out,
-                    200,
-                    "OK",
-                    "text/html; charset=utf-8",
-                    buildPlaceholderHtml("No Active Project", "Select or create a project in DEVX AI Studio to start live local preview.")
-                )
-                return
-            }
-
-            val resolvedFile = resolveRequestedFile(rootDir, decodedPath)
-            if (resolvedFile == null) {
-                if (decodedPath == "/" || decodedPath.isBlank()) {
+                val rootDir = activeProjectDir
+                if (rootDir == null || !rootDir.exists() || !rootDir.isDirectory) {
                     sendText(
                         out,
                         200,
                         "OK",
                         "text/html; charset=utf-8",
-                        buildPlaceholderHtml(
-                            rootDir.name,
-                            "No index.html or preview/index.html found in ${rootDir.name} yet. Tap 'Generate Preview' or build an app in Studio."
-                        )
+                        buildPlaceholderHtml("DEVX AI Preview", "Build or select a project to see your live app here.")
                     )
-                } else {
-                    sendText(out, 404, "Not Found", "text/plain; charset=utf-8", "404 Not Found: $decodedPath")
+                    return
                 }
-                return
-            }
 
-            val mime = guessMimeType(resolvedFile.name)
-            val bytes = resolvedFile.readBytes()
-            val header = buildString {
-                append("HTTP/1.1 200 OK\r\n")
-                append("Content-Type: $mime\r\n")
-                append("Content-Length: ${bytes.size}\r\n")
-                append("Cache-Control: no-store, no-cache, must-revalidate, max-age=0\r\n")
-                append("Pragma: no-cache\r\n")
-                append("Access-Control-Allow-Origin: *\r\n")
-                append("Connection: close\r\n\r\n")
+                val resolvedFile = resolveRequestedFile(rootDir, decodedPath)
+                if (resolvedFile == null) {
+                    if (decodedPath == "/" || decodedPath.isBlank()) {
+                        sendText(
+                            out,
+                            200,
+                            "OK",
+                            "text/html; charset=utf-8",
+                            buildPlaceholderHtml(rootDir.name, "No preview/index.html found yet. Tap Generate Preview.")
+                        )
+                    } else {
+                        sendText(out, 404, "Not Found", "text/plain; charset=utf-8", "404 Not Found: $decodedPath")
+                    }
+                    return
+                }
+
+                val mime = guessMimeType(resolvedFile.name)
+                val bytes = resolvedFile.readBytes()
+                val header = buildString {
+                    append("HTTP/1.1 200 OK\r\n")
+                    append("Content-Type: $mime\r\n")
+                    append("Content-Length: ${bytes.size}\r\n")
+                    append("Cache-Control: no-store, no-cache, must-revalidate, max-age=0\r\n")
+                    append("Pragma: no-cache\r\n")
+                    append("Access-Control-Allow-Origin: *\r\n")
+                    append("Connection: close\r\n\r\n")
+                }
+                out.write(header.toByteArray(StandardCharsets.UTF_8))
+                if (method == "GET") {
+                    out.write(bytes)
+                }
+                out.flush()
             }
-            out.write(header.toByteArray(StandardCharsets.UTF_8))
-            if (method == "GET") {
-                out.write(bytes)
-            }
-            out.flush()
         }
     }
 
@@ -173,7 +203,6 @@ class LocalPreviewServer {
         val rootCanon = rootDir.canonicalFile
         val cleanRel = decodedPath.trimStart('/')
 
-        // Root request -> find active or standard preview HTML entry
         if (cleanRel.isEmpty()) {
             val candidates = listOfNotNull(
                 activeEntryPath?.trimStart('/'),
@@ -190,7 +219,6 @@ class LocalPreviewServer {
             return null
         }
 
-        // Direct path inside project root
         val direct = safeChild(rootCanon, cleanRel)
         if (direct != null && direct.exists()) {
             if (direct.isFile) return direct
@@ -200,8 +228,6 @@ class LocalPreviewServer {
             }
         }
 
-        // Fallback: if entry is inside a subfolder (e.g., preview/index.html or dist/index.html),
-        // check relative assets inside that folder (e.g., /style.css -> preview/style.css)
         val entryParent = activeEntryPath?.substringBeforeLast('/', "")?.trimStart('/').orEmpty()
         if (entryParent.isNotEmpty()) {
             val nested = safeChild(rootCanon, "$entryParent/$cleanRel")
@@ -264,10 +290,9 @@ class LocalPreviewServer {
 <head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/>
 <style>
   body{margin:0;min-height:100vh;background:#131314;color:#e3e3e3;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;padding:24px}
-  .box{max-width:360px;background:#1e1f20;border:1px solid #2e3033;border-radius:16px;padding:20px;text-align:center}
+  .box{max-width:340px;background:#1e1f20;border:1px solid #2e3033;border-radius:16px;padding:20px;text-align:center}
   h2{margin:0 0 8px;font-size:16px;color:#fff}
   p{margin:0;font-size:13px;color:#9aa0a6;line-height:1.5}
-  .tag{display:inline-block;margin-top:12px;padding:4px 10px;border-radius:8px;background:#17253d;color:#8ab4f8;font-family:monospace;font-size:11px}
 </style></head>
-<body><div class="box"><h2>$title</h2><p>$message</p><div class="tag">http://127.0.0.1:$boundPort</div></div></body></html>"""
+<body><div class="box"><h2>$title</h2><p>$message</p></div></body></html>"""
 }

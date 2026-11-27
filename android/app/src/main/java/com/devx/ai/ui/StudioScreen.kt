@@ -27,26 +27,25 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.OpenInBrowser
-import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Save
-import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -72,7 +71,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
@@ -89,7 +87,9 @@ import com.devx.ai.workflow.AndroidWorkflowGenerator
 import com.devx.ai.workspace.AgentExecutionPlan
 import com.devx.ai.workspace.WorkspaceManager
 import com.devx.ai.workspace.WorkspaceProject
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun StudioScreen(
@@ -112,6 +112,7 @@ fun StudioScreen(
     var showNewProjectDialog by remember { mutableStateOf(false) }
     var newProjectName by remember { mutableStateOf("") }
     var newProjectPrompt by remember { mutableStateOf("") }
+    var showApkDialog by remember { mutableStateOf(false) }
 
     // Builder state
     var agentPrompt by remember { mutableStateOf("") }
@@ -132,8 +133,6 @@ fun StudioScreen(
     var selectedFilePath by remember { mutableStateOf<String?>(null) }
     var editorContent by remember { mutableStateOf("") }
     var editorDirty by remember { mutableStateOf(false) }
-    var fileSearchQuery by remember { mutableStateOf("") }
-    var searchHits by remember { mutableStateOf<List<Triple<String, Int, String>>>(emptyList()) }
     var showNewFileDialog by remember { mutableStateOf(false) }
     var newFilePath by remember { mutableStateOf("") }
     var pendingDeleteFile by remember { mutableStateOf<String?>(null) }
@@ -143,37 +142,44 @@ fun StudioScreen(
 
     fun refreshProjectWorkspace(projId: String) {
         if (projId.isBlank()) return
-        val dir = workspaceManager.projectDir(projId)
-        val files = workspaceManager.listRelativeFiles(dir)
-        projectFiles = files
-        val (entry, html) = workspaceManager.findPreviewHtml(projId)
-        previewEntryPath = entry
-        previewHtml = html
+        scope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                val dir = workspaceManager.projectDir(projId)
+                val files = runCatching { workspaceManager.listRelativeFiles(dir) }.getOrDefault(emptyList())
+                val (entry, html) = runCatching { workspaceManager.findPreviewHtml(projId) }.getOrDefault(null to "")
+                if (!localPreviewServer.isRunning()) {
+                    runCatching { localPreviewServer.startBlocking(4173) }
+                }
+                localPreviewServer.activeProjectDir = dir
+                localPreviewServer.activeEntryPath = entry
+                val wf = runCatching { workspaceManager.readFile(projId, ".github/workflows/build-android-apk.yml") }.getOrDefault("")
+                val currentPath = selectedFilePath
+                val nextFile = if (currentPath != null && currentPath in files) {
+                    currentPath
+                } else {
+                    files.firstOrNull { it == "preview/index.html" }
+                        ?: files.firstOrNull { it.endsWith(".kt") }
+                        ?: files.firstOrNull()
+                }
+                val fileText = if (nextFile != null) {
+                    runCatching { workspaceManager.readFile(projId, nextFile) }.getOrDefault("")
+                } else ""
+                Triple(Triple(files, entry, html), Triple(wf, nextFile, fileText), localPreviewServer.isRunning())
+            }
 
-        // Bind embedded loopback HTTP dev server directly to this project folder
-        if (!localPreviewServer.isRunning()) {
-            localPreviewServer.start(4173)
-        }
-        localPreviewServer.activeProjectDir = dir
-        localPreviewServer.activeEntryPath = entry
-        val nextVersion = previewVersion + 1
-        previewVersion = nextVersion
-        previewServerUrl = if (localPreviewServer.isRunning()) {
-            localPreviewServer.getPreviewUrl(entry, nextVersion)
-        } else {
-            ""
-        }
-
-        val wf = workspaceManager.readFile(projId, ".github/workflows/build-android-apk.yml")
-        workflowYaml = wf
-        val currentPath = selectedFilePath
-        if (currentPath == null || currentPath !in files) {
-            val defaultFile = files.firstOrNull { it == "preview/index.html" }
-                ?: files.firstOrNull { it.endsWith(".kt") }
-                ?: files.firstOrNull()
-            selectedFilePath = defaultFile
-            editorContent = if (defaultFile != null) workspaceManager.readFile(projId, defaultFile) else ""
-            editorDirty = false
+            val (filesTriple, wfTriple, serverUp) = loaded
+            projectFiles = filesTriple.first
+            previewEntryPath = filesTriple.second
+            previewHtml = filesTriple.third
+            val nextVersion = previewVersion + 1
+            previewVersion = nextVersion
+            previewServerUrl = if (serverUp) localPreviewServer.getPreviewUrl(filesTriple.second, nextVersion) else ""
+            workflowYaml = wfTriple.first
+            if (selectedFilePath != wfTriple.second || !editorDirty) {
+                selectedFilePath = wfTriple.second
+                editorContent = wfTriple.third
+                editorDirty = false
+            }
         }
     }
 
@@ -186,12 +192,13 @@ fun StudioScreen(
             .fillMaxSize()
             .background(DevxColors.BgCanvas)
     ) {
-        // Studio Project & Mode Toolbar (Google AI Studio Build Style)
+        // Minimal Google AI Studio Bar: Project Selector + [Build | Preview | Code]
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(DevxColors.BgRail)
-                .padding(horizontal = 12.dp, vertical = 10.dp)
+                .padding(horizontal = 12.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -201,28 +208,23 @@ fun StudioScreen(
                 Box {
                     Row(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
+                            .clip(RoundedCornerShape(9.dp))
                             .background(DevxColors.BgSurface)
-                            .border(1.dp, DevxColors.BorderStrong, RoundedCornerShape(10.dp))
+                            .border(1.dp, DevxColors.Border, RoundedCornerShape(9.dp))
                             .clickable { projectDropdownOpen = true }
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(
-                            Icons.Filled.AutoAwesome,
-                            contentDescription = null,
-                            tint = DevxColors.AccentBlueLight,
-                            modifier = Modifier.size(16.dp)
-                        )
-                        Spacer(Modifier.width(8.dp))
                         Text(
                             text = selectedProjectId.ifBlank { "Select Project" },
                             color = DevxColors.TextPrimary,
                             fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
+                            fontWeight = FontWeight.Medium,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                        Spacer(Modifier.width(4.dp))
+                        Icon(Icons.Filled.ArrowDropDown, contentDescription = null, tint = DevxColors.TextSecondary, modifier = Modifier.size(18.dp))
                     }
                     DropdownMenu(
                         expanded = projectDropdownOpen,
@@ -232,14 +234,7 @@ fun StudioScreen(
                         projects.forEach { p ->
                             DropdownMenuItem(
                                 text = {
-                                    Column {
-                                        Text(p.id, color = DevxColors.TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                                        Text(
-                                            "${p.fileCount} files" + (if (p.hasPreview) " · Preview" else "") + (if (p.hasApkWorkflow) " · APK CI" else ""),
-                                            color = DevxColors.TextSecondary,
-                                            fontSize = 11.sp
-                                        )
-                                    }
+                                    Text(p.id, color = DevxColors.TextPrimary, fontSize = 13.sp)
                                 },
                                 onClick = {
                                     projectDropdownOpen = false
@@ -251,21 +246,38 @@ fun StudioScreen(
                     }
                 }
 
-                OutlinedButton(
-                    onClick = { showNewProjectDialog = true },
-                    shape = DevxButtonShape,
-                    border = devxCardBorder(),
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-                ) {
-                    Icon(Icons.Filled.Add, contentDescription = null, tint = DevxColors.AccentBlueLight, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("New App", color = DevxColors.TextPrimary, fontSize = 12.sp)
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(DevxColors.BgSurface)
+                            .border(1.dp, DevxColors.Border, RoundedCornerShape(9.dp))
+                            .clickable { showApkDialog = true }
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Filled.Build, contentDescription = null, tint = DevxColors.Success, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("APK CI", color = DevxColors.TextPrimary, fontSize = 12.sp)
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(DevxColors.AccentBlue)
+                            .clickable { showNewProjectDialog = true }
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Filled.Add, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(3.dp))
+                            Text("New", color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                        }
+                    }
                 }
             }
 
-            Spacer(Modifier.height(10.dp))
-
-            // Segmented Tabs: Builder | Preview | Code | APK CI
+            // Clean 3-Mode Toggle: Build | Preview | Code
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -275,14 +287,12 @@ fun StudioScreen(
                     .padding(3.dp),
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                val tabs = listOf(
-                    Triple("builder", "Builder", Icons.Filled.AutoAwesome),
+                listOf(
+                    Triple("builder", "Build", Icons.Filled.AutoAwesome),
                     Triple("preview", "Preview", Icons.Filled.Visibility),
-                    Triple("code", "Code", Icons.Filled.Code),
-                    Triple("apk", "APK CI", Icons.Filled.Build)
-                )
-                tabs.forEach { (id, label, icon) ->
-                    val selected = activeTab == id
+                    Triple("code", "Code", Icons.Filled.Code)
+                ).forEach { (id, label, icon) ->
+                    val selected = activeTab == id || (id == "builder" && activeTab == "apk")
                     Row(
                         modifier = Modifier
                             .weight(1f)
@@ -290,7 +300,7 @@ fun StudioScreen(
                             .background(if (selected) DevxColors.BgElevated else Color.Transparent)
                             .clickable {
                                 onChangeTab(id)
-                                if (id == "preview" || id == "apk") refreshProjectWorkspace(selectedProjectId)
+                                if (id == "preview") refreshProjectWorkspace(selectedProjectId)
                             }
                             .padding(vertical = 8.dp),
                         horizontalArrangement = Arrangement.Center,
@@ -302,13 +312,12 @@ fun StudioScreen(
                             tint = if (selected) DevxColors.AccentBlueLight else DevxColors.TextSecondary,
                             modifier = Modifier.size(15.dp)
                         )
-                        Spacer(Modifier.width(4.dp))
+                        Spacer(Modifier.width(5.dp))
                         Text(
                             label,
                             color = if (selected) DevxColors.TextPrimary else DevxColors.TextSecondary,
-                            fontSize = 11.sp,
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                            maxLines = 1
+                            fontSize = 12.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
                         )
                     }
                 }
@@ -322,371 +331,85 @@ fun StudioScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(DevxColors.AccentBlueBg)
-                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                Text(
-                    statusBanner.orEmpty(),
-                    color = DevxColors.AccentBlueLight,
-                    fontSize = 12.sp,
-                    modifier = Modifier.weight(1f)
-                )
-                Text(
-                    "Dismiss",
-                    color = DevxColors.TextPrimary,
-                    fontSize = 11.sp,
-                    modifier = Modifier.clickable { statusBanner = null }
-                )
+                Text(statusBanner.orEmpty(), color = DevxColors.AccentBlueLight, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                Text("OK", color = DevxColors.TextPrimary, fontSize = 11.sp, modifier = Modifier.clickable { statusBanner = null })
             }
         }
 
         when (activeTab) {
-            "builder" -> {
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    item {
-                        Card(colors = devxCardColors(), border = devxCardBorder(), shape = DevxCardShape) {
-                            Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Text(
-                                    "Autonomous Android App Builder",
-                                    color = DevxColors.TextPrimary,
-                                    fontSize = 15.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                                Text(
-                                    "Describe the app you want to create. DEVX generates a 10-step agent plan, writes real Kotlin/Compose files + interactive Preview + error-free Node-24 APK GitHub Actions workflow.",
-                                    color = DevxColors.TextSecondary,
-                                    fontSize = 12.sp,
-                                    lineHeight = 18.sp
-                                )
-
-                                Row(
-                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    listOf(
-                                        "Create an Android video editor app",
-                                        "Build an offline Tamil & English task tracker Android app",
-                                        "Build a local expense manager app"
-                                    ).forEach { sample ->
-                                        Box(
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(8.dp))
-                                                .background(DevxColors.BgElevated)
-                                                .border(1.dp, DevxColors.BorderStrong, RoundedCornerShape(8.dp))
-                                                .clickable { agentPrompt = sample }
-                                                .padding(horizontal = 10.dp, vertical = 6.dp)
-                                        ) {
-                                            Text(sample, color = DevxColors.TextPrimary, fontSize = 11.sp)
-                                        }
-                                    }
-                                }
-
-                                OutlinedTextField(
-                                    value = agentPrompt,
-                                    onValueChange = { agentPrompt = it },
-                                    modifier = Modifier.fillMaxWidth(),
-                                    minLines = 3,
-                                    maxLines = 5,
-                                    placeholder = { Text("Example: Create an Android video editor app with multi-track timeline...") },
-                                    colors = devxTextFieldColors(),
-                                    shape = DevxButtonShape
-                                )
-
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Button(
-                                        onClick = {
-                                            if (agentPrompt.isNotBlank()) {
-                                                activePlan = workspaceManager.planAutonomousBuild(agentPrompt)
-                                                onAudit("agent_plan", "agent", "Planned project for: ${agentPrompt.take(60)}", "ok")
-                                            }
-                                        },
-                                        colors = ButtonDefaults.buttonColors(containerColor = DevxColors.AccentBlue),
-                                        shape = DevxButtonShape,
-                                        enabled = agentPrompt.isNotBlank() && !isBuilding
-                                    ) {
-                                        Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
-                                        Spacer(Modifier.width(6.dp))
-                                        Text("Generate 10-Step Plan", fontSize = 13.sp)
-                                    }
-
-                                    OutlinedButton(
-                                        onClick = {
-                                            val yaml = workspaceManager.injectAndroidWorkflow(selectedProjectId)
-                                            workflowYaml = yaml
-                                            onProjectsChanged()
-                                            statusBanner = "Verified Node-24 APK workflow injected into $selectedProjectId"
-                                            onAudit("apk_workflow_inject", "workflow", "Injected build-android-apk.yml into $selectedProjectId", "ok")
-                                        },
-                                        shape = DevxButtonShape,
-                                        border = devxCardBorder()
-                                    ) {
-                                        Text("+ APK Workflow", color = DevxColors.AccentBlueLight, fontSize = 12.sp)
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    val plan = activePlan
-                    if (plan != null) {
-                        item {
-                            Card(
-                                colors = devxCardColors(),
-                                border = devxCardBorder(highlight = plan.awaitingApproval),
-                                shape = DevxCardShape
-                            ) {
-                                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Column {
-                                            Text(
-                                                "Execution Plan · ${plan.projectId}",
-                                                color = DevxColors.TextPrimary,
-                                                fontSize = 14.sp,
-                                                fontWeight = FontWeight.SemiBold
-                                            )
-                                            Text(
-                                                "Target: ${plan.target} · 8 Specialized Agent Roles",
-                                                color = DevxColors.TextSecondary,
-                                                fontSize = 11.sp
-                                            )
-                                        }
-                                        if (!plan.awaitingApproval) {
-                                            Button(
-                                                onClick = { onChangeTab("preview") },
-                                                colors = ButtonDefaults.buttonColors(containerColor = DevxColors.AccentBlue),
-                                                shape = DevxButtonShape,
-                                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-                                            ) {
-                                                Text("Open Preview", fontSize = 12.sp)
-                                            }
-                                        }
-                                    }
-
-                                    if (plan.awaitingApproval) {
-                                        Box(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .clip(RoundedCornerShape(10.dp))
-                                                .background(DevxColors.WarningBg)
-                                                .border(1.dp, DevxColors.Warning, RoundedCornerShape(10.dp))
-                                                .padding(12.dp)
-                                        ) {
-                                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                                Text(
-                                                    "Permission Gate: Approve file creation in ${plan.projectId}/?",
-                                                    color = DevxColors.Warning,
-                                                    fontSize = 12.sp,
-                                                    fontWeight = FontWeight.SemiBold
-                                                )
-                                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                                    Button(
-                                                        onClick = {
-                                                            isBuilding = true
-                                                            scope.launch {
-                                                                val done = workspaceManager.approveAndExecutePlan(plan)
-                                                                activePlan = done
-                                                                isBuilding = false
-                                                                onProjectsChanged()
-                                                                onSelectProject(done.projectId)
-                                                                refreshProjectWorkspace(done.projectId)
-                                                                statusBanner = done.summary
-                                                                onAudit("agent_build", "agent", "Built ${done.projectId} via autonomous agent", "ok")
-                                                                onChangeTab("preview")
-                                                            }
-                                                        },
-                                                        enabled = !isBuilding,
-                                                        colors = ButtonDefaults.buttonColors(containerColor = DevxColors.AccentBlue),
-                                                        shape = DevxButtonShape
-                                                    ) {
-                                                        Text(if (isBuilding) "Building..." else "Approve & Build App", fontSize = 12.sp)
-                                                    }
-                                                    OutlinedButton(
-                                                        onClick = {
-                                                            activePlan = null
-                                                            onAudit("agent_denied", "agent", "User denied build plan for ${plan.projectId}", "denied")
-                                                        },
-                                                        shape = DevxButtonShape,
-                                                        border = devxCardBorder()
-                                                    ) {
-                                                        Text("Deny", color = DevxColors.Danger, fontSize = 12.sp)
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    if (plan.summary.isNotBlank()) {
-                                        Text(plan.summary, color = DevxColors.Success, fontSize = 12.sp)
-                                    }
-
-                                    plan.steps.forEach { step ->
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .clip(RoundedCornerShape(8.dp))
-                                                .background(DevxColors.BgCanvas)
-                                                .padding(10.dp),
-                                            verticalAlignment = Alignment.Top
-                                        ) {
-                                            val tint = when (step.status) {
-                                                "completed" -> DevxColors.Success
-                                                "awaiting_approval" -> DevxColors.Warning
-                                                else -> DevxColors.TextMuted
-                                            }
-                                            Text(
-                                                "${step.index}.",
-                                                color = tint,
-                                                fontSize = 12.sp,
-                                                fontWeight = FontWeight.Bold,
-                                                modifier = Modifier.width(22.dp)
-                                            )
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Row(
-                                                    modifier = Modifier.fillMaxWidth(),
-                                                    horizontalArrangement = Arrangement.SpaceBetween
-                                                ) {
-                                                    Text(step.title, color = DevxColors.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                                                    Text(step.role, color = DevxColors.AccentBlueLight, fontSize = 10.sp)
-                                                }
-                                                if (step.output.isNotBlank()) {
-                                                    Text(step.output, color = DevxColors.TextSecondary, fontSize = 11.sp)
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
             "preview" -> {
                 Column(modifier = Modifier.fillMaxSize()) {
-                    // Local Dev Server Browser Bar (http://127.0.0.1:4173/...)
-                    Column(
+                    // Clean 1-line Local Preview Server Bar
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .background(DevxColors.BgSurface)
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(DevxColors.BgCanvas)
-                                    .border(1.dp, DevxColors.Border, RoundedCornerShape(8.dp))
-                                    .padding(horizontal = 10.dp, vertical = 7.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(7.dp)
-                                        .clip(CircleShape)
-                                        .background(if (localPreviewServer.isRunning()) DevxColors.Success else DevxColors.Warning)
-                                )
-                                Spacer(Modifier.width(7.dp))
-                                Text(
-                                    text = if (previewServerUrl.isNotBlank()) {
-                                        previewServerUrl.substringBefore("?v=")
-                                    } else {
-                                        "Local preview server starting..."
-                                    },
-                                    color = DevxColors.TextPrimary,
-                                    fontSize = 11.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-
-                            IconButton(
-                                onClick = {
-                                    consoleLogs = emptyList()
-                                    refreshProjectWorkspace(selectedProjectId)
-                                },
-                                modifier = Modifier.size(34.dp)
-                            ) {
-                                Icon(Icons.Filled.Refresh, contentDescription = "Reload", tint = DevxColors.AccentBlueLight, modifier = Modifier.size(18.dp))
-                            }
-
-                            IconButton(
-                                onClick = {
-                                    val openUrl = previewServerUrl.substringBefore("?v=")
-                                    if (openUrl.startsWith("http://127.0.0.1")) {
-                                        runCatching {
-                                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(openUrl)))
-                                        }
-                                    }
-                                },
-                                modifier = Modifier.size(34.dp)
-                            ) {
-                                Icon(Icons.Filled.OpenInBrowser, contentDescription = "Open in Browser", tint = DevxColors.TextSecondary, modifier = Modifier.size(18.dp))
-                            }
-
-                            IconButton(
-                                onClick = { showConsole = !showConsole },
-                                modifier = Modifier.size(34.dp)
-                            ) {
-                                Icon(
-                                    Icons.Filled.Terminal,
-                                    contentDescription = "Console Logs",
-                                    tint = if (showConsole) DevxColors.AccentBlueLight else DevxColors.TextSecondary,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
-                        }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(DevxColors.BgCanvas)
+                                .border(1.dp, DevxColors.Border, RoundedCornerShape(8.dp))
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(if (localPreviewServer.isRunning()) DevxColors.Success else DevxColors.Warning)
+                            )
+                            Spacer(Modifier.width(7.dp))
                             Text(
-                                text = if (previewEntryPath != null) {
-                                    "Live HTTP Server · ${selectedProjectId}/${previewEntryPath}"
-                                } else {
-                                    "Live HTTP Server · ${localPreviewServer.getBaseUrl()}"
-                                },
-                                color = DevxColors.TextSecondary,
-                                fontSize = 10.sp,
+                                text = previewServerUrl.substringBefore("?v=").ifBlank { "http://127.0.0.1:4173/" },
+                                color = DevxColors.TextPrimary,
+                                fontSize = 11.sp,
                                 fontFamily = FontFamily.Monospace,
                                 maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f)
+                                overflow = TextOverflow.Ellipsis
                             )
-                            val entryPath = previewEntryPath
-                            if (entryPath != null) {
-                                Text(
-                                    "Edit HTML",
-                                    color = DevxColors.AccentBlueLight,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    modifier = Modifier
-                                        .clickable {
-                                            selectedFilePath = entryPath
-                                            editorContent = workspaceManager.readFile(selectedProjectId, entryPath)
-                                            editorDirty = false
-                                            onChangeTab("code")
-                                        }
-                                        .padding(start = 8.dp)
-                                )
-                            }
+                        }
+
+                        IconButton(
+                            onClick = {
+                                consoleLogs = emptyList()
+                                refreshProjectWorkspace(selectedProjectId)
+                            },
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(Icons.Filled.Refresh, contentDescription = "Reload", tint = DevxColors.AccentBlueLight, modifier = Modifier.size(18.dp))
+                        }
+
+                        IconButton(
+                            onClick = {
+                                val openUrl = previewServerUrl.substringBefore("?v=")
+                                if (openUrl.startsWith("http://127.0.0.1")) {
+                                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(openUrl))) }
+                                }
+                            },
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(Icons.Filled.OpenInBrowser, contentDescription = "Open in Browser", tint = DevxColors.TextSecondary, modifier = Modifier.size(18.dp))
+                        }
+
+                        IconButton(
+                            onClick = { showConsole = !showConsole },
+                            modifier = Modifier.size(34.dp)
+                        ) {
+                            Icon(
+                                Icons.Filled.Terminal,
+                                contentDescription = "Console",
+                                tint = if (showConsole) DevxColors.AccentBlueLight else DevxColors.TextSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
                         }
                     }
 
@@ -697,9 +420,7 @@ fun StudioScreen(
                             serverUrl = previewServerUrl,
                             fallbackHtml = previewHtml,
                             reloadKey = previewVersion,
-                            onConsoleLog = { line ->
-                                consoleLogs = (consoleLogs + line).takeLast(40)
-                            },
+                            onConsoleLog = { line -> consoleLogs = (consoleLogs + line).takeLast(40) },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .weight(1f)
@@ -712,33 +433,20 @@ fun StudioScreen(
                                 .padding(24.dp),
                             contentAlignment = Alignment.Center
                         ) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Text("No HTML preview in $selectedProjectId yet", color = DevxColors.TextPrimary, fontWeight = FontWeight.SemiBold)
-                                Text(
-                                    "Generate a live preview/index.html now and serve it instantly on ${localPreviewServer.getBaseUrl().ifBlank { "http://127.0.0.1:4173" }}.",
-                                    color = DevxColors.TextSecondary,
-                                    fontSize = 12.sp
-                                )
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Button(
-                                        onClick = {
-                                            workspaceManager.ensurePreviewHtml(selectedProjectId)
+                            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                Text("No preview ready yet", color = DevxColors.TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                                Button(
+                                    onClick = {
+                                        scope.launch {
+                                            withContext(Dispatchers.IO) { workspaceManager.ensurePreviewHtml(selectedProjectId) }
                                             onProjectsChanged()
                                             refreshProjectWorkspace(selectedProjectId)
-                                            statusBanner = "Generated preview/index.html — serving live on ${localPreviewServer.getBaseUrl()}"
-                                        },
-                                        colors = ButtonDefaults.buttonColors(containerColor = DevxColors.AccentBlue),
-                                        shape = DevxButtonShape
-                                    ) {
-                                        Text("Generate Live Preview")
-                                    }
-                                    OutlinedButton(
-                                        onClick = { onChangeTab("builder") },
-                                        shape = DevxButtonShape,
-                                        border = devxCardBorder()
-                                    ) {
-                                        Text("Builder", color = DevxColors.TextPrimary)
-                                    }
+                                        }
+                                    },
+                                    colors = ButtonDefaults.buttonColors(containerColor = DevxColors.AccentBlue),
+                                    shape = DevxButtonShape
+                                ) {
+                                    Text("Generate Live Preview")
                                 }
                             }
                         }
@@ -749,29 +457,18 @@ fun StudioScreen(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(130.dp)
+                                .height(120.dp)
                                 .background(DevxColors.BgRail)
                                 .padding(8.dp)
                         ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text("WebView Console (${consoleLogs.size})", color = DevxColors.AccentBlueLight, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                                Text(
-                                    "Clear",
-                                    color = DevxColors.TextSecondary,
-                                    fontSize = 10.sp,
-                                    modifier = Modifier.clickable { consoleLogs = emptyList() }
-                                )
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text("Console (${consoleLogs.size})", color = DevxColors.AccentBlueLight, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                Text("Clear", color = DevxColors.TextSecondary, fontSize = 10.sp, modifier = Modifier.clickable { consoleLogs = emptyList() })
                             }
                             Spacer(Modifier.height(4.dp))
                             LazyColumn(modifier = Modifier.fillMaxSize()) {
                                 if (consoleLogs.isEmpty()) {
-                                    item {
-                                        Text("No console logs or errors yet.", color = DevxColors.TextMuted, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
-                                    }
+                                    item { Text("No console output yet.", color = DevxColors.TextMuted, fontSize = 11.sp, fontFamily = FontFamily.Monospace) }
                                 } else {
                                     items(consoleLogs) { line ->
                                         Text(line, color = DevxColors.TextPrimary, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
@@ -790,101 +487,46 @@ fun StudioScreen(
                         .padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    // Search + New File Bar
+                    // File Strip + New File
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        OutlinedTextField(
-                            value = fileSearchQuery,
-                            onValueChange = { q ->
-                                fileSearchQuery = q
-                                searchHits = workspaceManager.searchAcrossFiles(selectedProjectId, q)
-                            },
-                            modifier = Modifier.weight(1f),
-                            singleLine = true,
-                            leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null, tint = DevxColors.TextSecondary, modifier = Modifier.size(18.dp)) },
-                            placeholder = { Text("Search across project files...", fontSize = 12.sp) },
-                            colors = devxTextFieldColors(),
-                            shape = DevxButtonShape
-                        )
-                        OutlinedButton(
-                            onClick = { showNewFileDialog = true },
-                            shape = DevxButtonShape,
-                            border = devxCardBorder(),
-                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 12.dp)
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Icon(Icons.Filled.Add, contentDescription = "New File", tint = DevxColors.AccentBlueLight, modifier = Modifier.size(18.dp))
-                        }
-                    }
-
-                    if (searchHits.isNotEmpty()) {
-                        Card(colors = devxCardColors(elevated = true), border = devxCardBorder(), shape = DevxCardShape) {
-                            Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text("Search Matches (${searchHits.size})", color = DevxColors.AccentBlueLight, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                                searchHits.take(6).forEach { (path, lineNum, snippet) ->
-                                    Column(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .clickable {
-                                                selectedFilePath = path
-                                                editorContent = workspaceManager.readFile(selectedProjectId, path)
+                            projectFiles.forEach { file ->
+                                val isSelected = file == selectedFilePath
+                                Row(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(if (isSelected) DevxColors.AccentBlueBg else DevxColors.BgSurface)
+                                        .border(1.dp, if (isSelected) DevxColors.AccentBlueLight else DevxColors.Border, RoundedCornerShape(8.dp))
+                                        .clickable {
+                                            selectedFilePath = file
+                                            scope.launch {
+                                                editorContent = withContext(Dispatchers.IO) { workspaceManager.readFile(selectedProjectId, file) }
                                                 editorDirty = false
-                                                fileSearchQuery = ""
-                                                searchHits = emptyList()
                                             }
-                                            .padding(6.dp)
-                                    ) {
-                                        Text("$path:$lineNum", color = DevxColors.TextPrimary, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
-                                        Text(snippet, color = DevxColors.TextSecondary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    }
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(Icons.Filled.InsertDriveFile, contentDescription = null, tint = if (isSelected) DevxColors.AccentBlueLight else DevxColors.TextSecondary, modifier = Modifier.size(13.dp))
+                                    Spacer(Modifier.width(5.dp))
+                                    Text(file.substringAfterLast('/'), color = if (isSelected) DevxColors.TextPrimary else DevxColors.TextSecondary, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
                                 }
                             }
                         }
-                    }
-
-                    // Horizontal File Selector Strip
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        projectFiles.forEach { file ->
-                            val isSelected = file == selectedFilePath
-                            Row(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(if (isSelected) DevxColors.AccentBlueBg else DevxColors.BgSurface)
-                                    .border(1.dp, if (isSelected) DevxColors.AccentBlueLight else DevxColors.Border, RoundedCornerShape(8.dp))
-                                    .clickable {
-                                        selectedFilePath = file
-                                        editorContent = workspaceManager.readFile(selectedProjectId, file)
-                                        editorDirty = false
-                                    }
-                                    .padding(horizontal = 10.dp, vertical = 7.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(
-                                    Icons.Filled.InsertDriveFile,
-                                    contentDescription = null,
-                                    tint = if (isSelected) DevxColors.AccentBlueLight else DevxColors.TextSecondary,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                                Spacer(Modifier.width(5.dp))
-                                Text(
-                                    file.substringAfterLast('/'),
-                                    color = if (isSelected) DevxColors.TextPrimary else DevxColors.TextSecondary,
-                                    fontSize = 12.sp,
-                                    fontFamily = FontFamily.Monospace
-                                )
-                            }
+                        IconButton(onClick = { showNewFileDialog = true }, modifier = Modifier.size(34.dp)) {
+                            Icon(Icons.Filled.Add, contentDescription = "New File", tint = DevxColors.AccentBlueLight)
                         }
                     }
 
-                    // Active File Toolbar + Editor
                     val activeFile = selectedFilePath
                     if (activeFile != null) {
                         Row(
@@ -901,38 +543,40 @@ fun StudioScreen(
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f)
                             )
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
                                 IconButton(
                                     onClick = {
-                                        val target = selectedFilePath ?: return@IconButton
                                         if (settings.askBeforeDeleteFiles) {
-                                            pendingDeleteFile = target
+                                            pendingDeleteFile = activeFile
                                         } else {
-                                            workspaceManager.deleteFile(selectedProjectId, target)
-                                            selectedFilePath = null
-                                            refreshProjectWorkspace(selectedProjectId)
-                                            onProjectsChanged()
-                                            onAudit("delete_file", "workspace", "Deleted $target", "ok")
+                                            scope.launch {
+                                                withContext(Dispatchers.IO) { workspaceManager.deleteFile(selectedProjectId, activeFile) }
+                                                selectedFilePath = null
+                                                refreshProjectWorkspace(selectedProjectId)
+                                                onProjectsChanged()
+                                            }
                                         }
-                                    }
+                                    },
+                                    modifier = Modifier.size(32.dp)
                                 ) {
-                                    Icon(Icons.Filled.Delete, contentDescription = "Delete File", tint = DevxColors.Danger, modifier = Modifier.size(18.dp))
+                                    Icon(Icons.Filled.Delete, contentDescription = "Delete", tint = DevxColors.Danger, modifier = Modifier.size(17.dp))
                                 }
                                 Button(
                                     onClick = {
-                                        val target = selectedFilePath ?: return@Button
-                                        workspaceManager.writeFile(selectedProjectId, target, editorContent)
-                                        editorDirty = false
-                                        refreshProjectWorkspace(selectedProjectId)
-                                        statusBanner = "Saved $target"
-                                        onAudit("save_file", "workspace", "Saved $selectedProjectId/$target", "ok")
+                                        scope.launch {
+                                            withContext(Dispatchers.IO) { workspaceManager.writeFile(selectedProjectId, activeFile, editorContent) }
+                                            editorDirty = false
+                                            refreshProjectWorkspace(selectedProjectId)
+                                            statusBanner = "Saved $activeFile"
+                                            onAudit("save_file", "workspace", "Saved $selectedProjectId/$activeFile", "ok")
+                                        }
                                     },
                                     enabled = editorDirty,
                                     colors = ButtonDefaults.buttonColors(containerColor = DevxColors.AccentBlue),
                                     shape = DevxButtonShape,
                                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                                 ) {
-                                    Icon(Icons.Filled.Save, contentDescription = null, modifier = Modifier.size(15.dp))
+                                    Icon(Icons.Filled.Save, contentDescription = null, modifier = Modifier.size(14.dp))
                                     Spacer(Modifier.width(5.dp))
                                     Text("Save", fontSize = 12.sp)
                                 }
@@ -961,118 +605,192 @@ fun StudioScreen(
                 }
             }
 
-            "apk" -> {
-                val report = remember(workflowYaml) {
-                    if (workflowYaml.isBlank()) null else AndroidWorkflowGenerator.validate(workflowYaml)
-                }
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .verticalScroll(rememberScrollState())
-                        .padding(12.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Card(colors = devxCardColors(), border = devxCardBorder(), shape = DevxCardShape) {
-                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Text(
-                                "GitHub Actions Android APK Workflow",
-                                color = DevxColors.TextPrimary,
-                                fontSize = 15.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Text(
-                                "Auto-generates Node 24 compatible .github/workflows/build-android-apk.yml with native runner sdkmanager, Gradle 8.11.1 wrapper bootstrap, and safe GITHUB_OUTPUT signing checks (zero secrets.* in if: errors).",
-                                color = DevxColors.TextSecondary,
-                                fontSize = 12.sp,
-                                lineHeight = 18.sp
-                            )
-
-                            if (report != null) {
-                                Row(
+            else -> {
+                // Clean Google AI Studio Build Canvas (Prompt-First at bottom!)
+                Column(modifier = Modifier.fillMaxSize()) {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                        contentPadding = PaddingValues(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        val plan = activePlan
+                        if (plan == null) {
+                            item {
+                                Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clip(RoundedCornerShape(10.dp))
-                                        .background(if (report.valid) DevxColors.SuccessBg else DevxColors.DangerBg)
-                                        .padding(10.dp),
-                                    verticalAlignment = Alignment.CenterVertically
+                                        .padding(top = 24.dp),
+                                    verticalArrangement = Arrangement.spacedBy(14.dp)
                                 ) {
-                                    Icon(
-                                        if (report.valid) Icons.Filled.CheckCircle else Icons.Filled.Error,
-                                        contentDescription = null,
-                                        tint = if (report.valid) DevxColors.Success else DevxColors.Danger,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Spacer(Modifier.width(8.dp))
                                     Text(
-                                        if (report.valid) {
-                                            "Verified: 0 errors, 0 warnings (Node 24 ready)"
-                                        } else {
-                                            "${report.errorCount} error(s), ${report.warningCount} warning(s) detected"
-                                        },
-                                        color = if (report.valid) DevxColors.Success else DevxColors.Danger,
-                                        fontSize = 12.sp,
+                                        "What do you want to build?",
+                                        color = DevxColors.TextPrimary,
+                                        fontSize = 22.sp,
                                         fontWeight = FontWeight.SemiBold
                                     )
-                                }
-                                report.issues.forEach { issue ->
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Icon(
-                                            if (issue.severity == "error") Icons.Filled.Error else Icons.Filled.Warning,
-                                            contentDescription = null,
-                                            tint = if (issue.severity == "error") DevxColors.Danger else DevxColors.Warning,
-                                            modifier = Modifier.size(14.dp)
-                                        )
-                                        Spacer(Modifier.width(6.dp))
-                                        Text(issue.message, color = DevxColors.TextPrimary, fontSize = 11.sp)
+                                    Text(
+                                        "Describe your app below. DEVX creates the files, starts the local preview server, and adds an error-free Android APK workflow.",
+                                        color = DevxColors.TextSecondary,
+                                        fontSize = 13.sp,
+                                        lineHeight = 19.sp
+                                    )
+                                    Spacer(Modifier.height(4.dp))
+                                    listOf(
+                                        "Create an Android video editor app",
+                                        "Build a Tamil & English task tracker app",
+                                        "Build an offline expense tracker app"
+                                    ).forEach { sample ->
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(DevxCardShape)
+                                                .background(DevxColors.BgSurface)
+                                                .border(1.dp, DevxColors.Border, DevxCardShape)
+                                                .clickable { agentPrompt = sample }
+                                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Text(sample, color = DevxColors.TextPrimary, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                                            Icon(Icons.Filled.AutoAwesome, contentDescription = null, tint = DevxColors.AccentBlueLight, modifier = Modifier.size(16.dp))
+                                        }
                                     }
                                 }
                             }
-
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Button(
-                                    onClick = {
-                                        val yaml = workspaceManager.injectAndroidWorkflow(selectedProjectId)
-                                        workflowYaml = yaml
-                                        onProjectsChanged()
-                                        statusBanner = "Wrote verified .github/workflows/build-android-apk.yml"
-                                        onAudit("workflow_autofix", "workflow", "Generated verified APK workflow for $selectedProjectId", "ok")
-                                    },
-                                    colors = ButtonDefaults.buttonColors(containerColor = DevxColors.AccentBlue),
-                                    shape = DevxButtonShape
+                        } else {
+                            item {
+                                Card(
+                                    colors = devxCardColors(),
+                                    border = devxCardBorder(highlight = true),
+                                    shape = DevxCardShape
                                 ) {
-                                    Text(if (workflowYaml.isBlank()) "Add APK Workflow" else "Auto-Fix & Regenerate", fontSize = 12.sp)
-                                }
-                                if (workflowYaml.isNotBlank()) {
-                                    OutlinedButton(
-                                        onClick = {
-                                            clipboard.setText(AnnotatedString(workflowYaml))
-                                            statusBanner = "Copied build-android-apk.yml to clipboard"
-                                        },
-                                        shape = DevxButtonShape,
-                                        border = devxCardBorder()
-                                    ) {
-                                        Icon(Icons.Filled.ContentCopy, contentDescription = null, tint = DevxColors.AccentBlueLight, modifier = Modifier.size(15.dp))
-                                        Spacer(Modifier.width(6.dp))
-                                        Text("Copy YAML", color = DevxColors.TextPrimary, fontSize = 12.sp)
+                                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text(plan.projectId, color = DevxColors.TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                                                Text(plan.prompt, color = DevxColors.TextSecondary, fontSize = 12.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                            }
+                                            if (!plan.awaitingApproval) {
+                                                Button(
+                                                    onClick = { onChangeTab("preview") },
+                                                    colors = ButtonDefaults.buttonColors(containerColor = DevxColors.AccentBlue),
+                                                    shape = DevxButtonShape
+                                                ) {
+                                                    Icon(Icons.Filled.Visibility, contentDescription = null, modifier = Modifier.size(15.dp))
+                                                    Spacer(Modifier.width(5.dp))
+                                                    Text("Preview", fontSize = 12.sp)
+                                                }
+                                            }
+                                        }
+
+                                        if (plan.awaitingApproval) {
+                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                Button(
+                                                    onClick = {
+                                                        isBuilding = true
+                                                        scope.launch {
+                                                            val done = workspaceManager.approveAndExecutePlan(plan)
+                                                            activePlan = done
+                                                            isBuilding = false
+                                                            onProjectsChanged()
+                                                            onSelectProject(done.projectId)
+                                                            refreshProjectWorkspace(done.projectId)
+                                                            onAudit("agent_build", "agent", "Built ${done.projectId}", "ok")
+                                                            onChangeTab("preview")
+                                                        }
+                                                    },
+                                                    enabled = !isBuilding,
+                                                    colors = ButtonDefaults.buttonColors(containerColor = DevxColors.AccentBlue),
+                                                    shape = DevxButtonShape
+                                                ) {
+                                                    Text(if (isBuilding) "Building..." else "Approve & Build App", fontSize = 13.sp)
+                                                }
+                                                OutlinedButton(
+                                                    onClick = { activePlan = null },
+                                                    shape = DevxButtonShape,
+                                                    border = devxCardBorder()
+                                                ) {
+                                                    Text("Cancel", color = DevxColors.TextSecondary, fontSize = 13.sp)
+                                                }
+                                            }
+                                        } else if (plan.summary.isNotBlank()) {
+                                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                                Icon(Icons.Filled.CheckCircle, contentDescription = null, tint = DevxColors.Success, modifier = Modifier.size(16.dp))
+                                                Spacer(Modifier.width(6.dp))
+                                                Text(plan.summary, color = DevxColors.Success, fontSize = 12.sp)
+                                            }
+                                        }
+
+                                        plan.steps.forEach { step ->
+                                            val dotColor = when (step.status) {
+                                                "completed" -> DevxColors.Success
+                                                "awaiting_approval" -> DevxColors.Warning
+                                                else -> DevxColors.TextMuted
+                                            }
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(7.dp)
+                                                        .clip(CircleShape)
+                                                        .background(dotColor)
+                                                )
+                                                Spacer(Modifier.width(8.dp))
+                                                Text(
+                                                    "${step.index}. ${step.title}",
+                                                    color = DevxColors.TextPrimary,
+                                                    fontSize = 12.sp,
+                                                    modifier = Modifier.weight(1f)
+                                                )
+                                                Text(step.role.removeSuffix(" Agent"), color = DevxColors.TextMuted, fontSize = 10.sp)
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
                     }
 
-                    if (workflowYaml.isNotBlank()) {
-                        Card(colors = devxCardColors(), border = devxCardBorder(), shape = DevxCardShape) {
-                            Column(modifier = Modifier.padding(12.dp)) {
-                                Text(".github/workflows/build-android-apk.yml", color = DevxColors.AccentBlueLight, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
-                                Spacer(Modifier.height(8.dp))
-                                Text(
-                                    workflowYaml,
-                                    color = DevxColors.TextPrimary,
-                                    fontSize = 11.sp,
-                                    lineHeight = 16.sp,
-                                    fontFamily = FontFamily.Monospace
-                                )
-                            }
+                    // Bottom Google AI Studio Prompt Composer
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(DevxColors.BgRail)
+                            .border(1.dp, DevxColors.Border)
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = agentPrompt,
+                            onValueChange = { agentPrompt = it },
+                            modifier = Modifier.weight(1f),
+                            maxLines = 4,
+                            placeholder = { Text("Describe the app you want to build...", fontSize = 13.sp) },
+                            colors = devxTextFieldColors(),
+                            shape = RoundedCornerShape(14.dp)
+                        )
+                        Button(
+                            onClick = {
+                                if (agentPrompt.isNotBlank() && !isBuilding) {
+                                    activePlan = workspaceManager.planAutonomousBuild(agentPrompt)
+                                    onAudit("agent_plan", "agent", "Planned: ${agentPrompt.take(60)}", "ok")
+                                }
+                            },
+                            enabled = agentPrompt.isNotBlank() && !isBuilding,
+                            colors = ButtonDefaults.buttonColors(containerColor = DevxColors.AccentBlue),
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(14.dp)
+                        ) {
+                            Icon(Icons.Filled.ArrowUpward, contentDescription = "Build", modifier = Modifier.size(18.dp))
                         }
                     }
                 }
@@ -1080,27 +798,94 @@ fun StudioScreen(
         }
     }
 
+    // APK Workflow Modal (Clean 1-tap access without cluttering main tabs)
+    if (showApkDialog) {
+        val report = remember(workflowYaml) {
+            if (workflowYaml.isBlank()) null else AndroidWorkflowGenerator.validate(workflowYaml)
+        }
+        AlertDialog(
+            onDismissRequest = { showApkDialog = false },
+            containerColor = DevxColors.BgSurface,
+            title = { Text("Android APK GitHub Workflow", color = DevxColors.TextPrimary, fontSize = 16.sp) },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(
+                        if (report?.valid == true) "Verified Node-24 workflow ready (0 errors)."
+                        else "Generates .github/workflows/build-android-apk.yml for automatic APK builds.",
+                        color = if (report?.valid == true) DevxColors.Success else DevxColors.TextSecondary,
+                        fontSize = 12.sp
+                    )
+                    if (workflowYaml.isNotBlank()) {
+                        Text(
+                            workflowYaml.take(900),
+                            color = DevxColors.TextPrimary,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(DevxColors.BgCanvas)
+                                .padding(8.dp)
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (workflowYaml.isNotBlank()) {
+                        TextButton(onClick = {
+                            clipboard.setText(AnnotatedString(workflowYaml))
+                            statusBanner = "Copied build-android-apk.yml"
+                        }) {
+                            Icon(Icons.Filled.ContentCopy, contentDescription = null, tint = DevxColors.AccentBlueLight, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Copy", color = DevxColors.AccentBlueLight)
+                        }
+                    }
+                    Button(
+                        onClick = {
+                            scope.launch {
+                                val yaml = withContext(Dispatchers.IO) { workspaceManager.injectAndroidWorkflow(selectedProjectId) }
+                                workflowYaml = yaml
+                                onProjectsChanged()
+                                statusBanner = "APK workflow saved to $selectedProjectId"
+                                showApkDialog = false
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = DevxColors.AccentBlue)
+                    ) { Text(if (workflowYaml.isBlank()) "Add Workflow" else "Regenerate") }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showApkDialog = false }) { Text("Close", color = DevxColors.TextSecondary) }
+            }
+        )
+    }
+
     // New Project Dialog
     if (showNewProjectDialog) {
         AlertDialog(
             onDismissRequest = { showNewProjectDialog = false },
             containerColor = DevxColors.BgSurface,
-            title = { Text("Create New Android Project", color = DevxColors.TextPrimary) },
+            title = { Text("New Project", color = DevxColors.TextPrimary) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     OutlinedTextField(
                         value = newProjectName,
                         onValueChange = { newProjectName = it },
-                        label = { Text("Project Folder Name") },
-                        placeholder = { Text("my-android-app") },
+                        label = { Text("Project Name") },
+                        placeholder = { Text("my-app") },
                         singleLine = true,
                         colors = devxTextFieldColors()
                     )
                     OutlinedTextField(
                         value = newProjectPrompt,
                         onValueChange = { newProjectPrompt = it },
-                        label = { Text("What should it build?") },
-                        placeholder = { Text("Video editor, notes app, calculator...") },
+                        label = { Text("Description") },
+                        placeholder = { Text("What should it build?") },
                         minLines = 2,
                         colors = devxTextFieldColors()
                     )
@@ -1110,18 +895,16 @@ fun StudioScreen(
                 Button(
                     onClick = {
                         val name = newProjectName.ifBlank { "devx-app-${System.currentTimeMillis() % 1000}" }
-                        val desc = newProjectPrompt.ifBlank { "Custom DEVX AI Android App" }
+                        val desc = newProjectPrompt.ifBlank { "DEVX AI App" }
                         showNewProjectDialog = false
                         newProjectName = ""
                         newProjectPrompt = ""
                         scope.launch {
-                            workspaceManager.createProjectFromPrompt(name, desc)
+                            withContext(Dispatchers.IO) { workspaceManager.createProjectFromPrompt(name, desc) }
                             onProjectsChanged()
                             val clean = name.lowercase().replace(Regex("[^a-z0-9_-]+"), "-").trim('-')
                             onSelectProject(clean)
                             refreshProjectWorkspace(clean)
-                            statusBanner = "Created project $clean with live Preview & APK workflow"
-                            onAudit("create_project", "workspace", "Created $clean", "ok")
                             onChangeTab("preview")
                         }
                     },
@@ -1139,13 +922,13 @@ fun StudioScreen(
         AlertDialog(
             onDismissRequest = { showNewFileDialog = false },
             containerColor = DevxColors.BgSurface,
-            title = { Text("New File in $selectedProjectId", color = DevxColors.TextPrimary) },
+            title = { Text("New File", color = DevxColors.TextPrimary) },
             text = {
                 OutlinedTextField(
                     value = newFilePath,
                     onValueChange = { newFilePath = it },
-                    label = { Text("Relative File Path") },
-                    placeholder = { Text("app/src/main/java/Utils.kt") },
+                    label = { Text("File Path") },
+                    placeholder = { Text("preview/app.js") },
                     singleLine = true,
                     colors = devxTextFieldColors()
                 )
@@ -1155,13 +938,14 @@ fun StudioScreen(
                     onClick = {
                         val cleanPath = newFilePath.trim().trimStart('/')
                         if (cleanPath.isNotEmpty()) {
-                            workspaceManager.writeFile(selectedProjectId, cleanPath, "// Created by DEVX AI\n")
-                            selectedFilePath = cleanPath
-                            editorContent = "// Created by DEVX AI\n"
-                            editorDirty = false
-                            refreshProjectWorkspace(selectedProjectId)
-                            onProjectsChanged()
-                            onAudit("create_file", "workspace", "Created $selectedProjectId/$cleanPath", "ok")
+                            scope.launch {
+                                withContext(Dispatchers.IO) { workspaceManager.writeFile(selectedProjectId, cleanPath, "// Created by DEVX AI\n") }
+                                selectedFilePath = cleanPath
+                                editorContent = "// Created by DEVX AI\n"
+                                editorDirty = false
+                                refreshProjectWorkspace(selectedProjectId)
+                                onProjectsChanged()
+                            }
                         }
                         newFilePath = ""
                         showNewFileDialog = false
@@ -1182,17 +966,18 @@ fun StudioScreen(
         AlertDialog(
             onDismissRequest = { pendingDeleteFile = null },
             containerColor = DevxColors.BgSurface,
-            title = { Text("Delete File?", color = DevxColors.TextPrimary) },
-            text = { Text("Permanently delete $target from $selectedProjectId?", color = DevxColors.TextSecondary) },
+            title = { Text("Delete $target?", color = DevxColors.TextPrimary) },
+            text = { Text("This permanently removes the file from $selectedProjectId.", color = DevxColors.TextSecondary) },
             confirmButton = {
                 Button(
                     onClick = {
-                        workspaceManager.deleteFile(selectedProjectId, target)
-                        selectedFilePath = null
                         pendingDeleteFile = null
-                        refreshProjectWorkspace(selectedProjectId)
-                        onProjectsChanged()
-                        onAudit("delete_file", "workspace", "Deleted $selectedProjectId/$target", "ok")
+                        scope.launch {
+                            withContext(Dispatchers.IO) { workspaceManager.deleteFile(selectedProjectId, target) }
+                            selectedFilePath = null
+                            refreshProjectWorkspace(selectedProjectId)
+                            onProjectsChanged()
+                        }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = DevxColors.Danger)
                 ) { Text("Delete", color = DevxColors.BgCanvas) }

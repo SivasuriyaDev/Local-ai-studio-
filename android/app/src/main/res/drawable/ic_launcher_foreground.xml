@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Center rounded blue emblem card inside 66dp adaptive safe zone -->
+    <path
+        android:fillColor="#1A73E8"
+        android:pathData="M34,26 L74,26 Q82,26 82,34 L82,74 Q82,82 74,82 L34,82 Q26,82 26,74 L26,34 Q26,26 34,26 Z" />
+    <!-- Subtle inner highlight -->
+    <path
+        android:fillColor="#2F86F6"
+        android:pathData="M34,26 L74,26 Q82,26 82,34 L82,52 Q54,60 26,46 L26,34 Q26,26 34,26 Z" />
+    <!-- Bold geometric 'D' -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M34,40 L44,40 C50.5,40 54.5,44.2 54.5,54 C54.5,63.8 50.5,68 44,68 L34,68 Z M39.5,45.2 L39.5,62.8 L43.6,62.8 C47.3,62.8 49,60.2 49,54 C49,47.8 47.3,45.2 43.6,45.2 Z" />
+    <!-- Bold geometric 'X' -->
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M56.5,40 L62.5,40 L66.3,48.4 L70.1,40 L76.1,40 L69.5,53.6 L76.5,68 L70.4,68 L66.3,58.8 L62.2,68 L56.1,68 L63.1,53.6 Z" />
+    <!-- AI Spark star in top-right corner -->
+    <path
+        android:fillColor="#D2E3FC"
+        android:pathData="M74,30 L75.6,34.4 L80,36 L75.6,37.6 L74,42 L72.4,37.6 L68,36 L72.4,34.4 Z" />
+</vector>

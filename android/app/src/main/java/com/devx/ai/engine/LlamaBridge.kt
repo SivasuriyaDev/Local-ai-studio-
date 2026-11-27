@@ -26,13 +26,20 @@ class LlamaBridge(private val context: Context) {
     companion object {
         private const val MIN_FREE_RAM_MB = 650L
         @Volatile
+        private var nativeLibAttempted: Boolean = false
+        @Volatile
         private var nativeLibLoaded: Boolean = false
 
-        init {
-            nativeLibLoaded = runCatching {
-                System.loadLibrary("devx_llama")
-                true
-            }.getOrDefault(false)
+        @Synchronized
+        private fun ensureNativeLibLoaded(): Boolean {
+            if (!nativeLibAttempted) {
+                nativeLibAttempted = true
+                nativeLibLoaded = runCatching {
+                    System.loadLibrary("devx_llama")
+                    true
+                }.getOrDefault(false)
+            }
+            return nativeLibLoaded
         }
     }
 
@@ -42,7 +49,7 @@ class LlamaBridge(private val context: Context) {
     private external fun nativeUnloadModel()
 
     fun isNativeEngineAvailable(): Boolean {
-        if (!nativeLibLoaded) return false
+        if (!ensureNativeLibLoaded()) return false
         return runCatching { nativeIsEngineCompiled() }.getOrDefault(false)
     }
 

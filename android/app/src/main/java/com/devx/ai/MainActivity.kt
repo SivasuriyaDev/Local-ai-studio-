@@ -4,6 +4,8 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -13,15 +15,17 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountTree
-import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.ChatBubbleOutline
 import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
@@ -92,7 +96,8 @@ class MainActivity : ComponentActivity() {
         val workspaceManager = WorkspaceManager(applicationContext, gitManager)
         val shellRunner = LocalShellRunner(gitManager)
 
-        localPreviewServer.start(4173)
+        // Start loopback HTTP preview server safely on a background thread (never on UI thread)
+        localPreviewServer.startAsync(4173)
 
         setContent {
             DevxTheme {
@@ -145,7 +150,9 @@ private fun DevxAppRoot(
 
     fun refreshProjects() {
         scope.launch {
-            val list = withContext(Dispatchers.IO) { workspaceManager.listProjects() }
+            val list = withContext(Dispatchers.IO) {
+                runCatching { workspaceManager.listProjects() }.getOrDefault(emptyList())
+            }
             projects = list
             if (selectedProjectId.isBlank() || list.none { it.id == selectedProjectId }) {
                 selectedProjectId = list.firstOrNull()?.id.orEmpty()
@@ -170,31 +177,31 @@ private fun DevxAppRoot(
 
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
-            DevxDatabase.seedDefaultsIfEmpty(db)
-            workspaceManager.ensureDefaultProject()
+            runCatching { DevxDatabase.seedDefaultsIfEmpty(db) }
+            runCatching { workspaceManager.ensureDefaultProject() }
         }
         refreshProjects()
-        // Auto-probe local llama-server / Ollama silently if running on phone
         if (settings.localEndpointUrl.isNotBlank()) {
-            inferenceClient.probeLocalServer(settings.localEndpointUrl).onSuccess { modelId ->
-                runtimeState = ActiveRuntimeState(
-                    connected = true,
-                    mode = "local_http",
-                    modelName = modelId,
-                    endpointUrl = settings.localEndpointUrl,
-                    statusMessage = "Connected to $modelId"
-                )
+            runCatching {
+                inferenceClient.probeLocalServer(settings.localEndpointUrl).onSuccess { modelId ->
+                    runtimeState = ActiveRuntimeState(
+                        connected = true,
+                        mode = "local_http",
+                        modelName = modelId,
+                        endpointUrl = settings.localEndpointUrl,
+                        statusMessage = "Connected to $modelId"
+                    )
+                }
             }
         }
     }
 
     val destinations = remember {
         listOf(
-            NavDestination("studio", "Studio", Icons.Filled.AutoAwesome),
+            NavDestination("studio", "Build", Icons.Filled.AutoAwesome),
             NavDestination("chat", "Chat", Icons.Filled.ChatBubbleOutline),
             NavDestination("github", "GitHub", Icons.Filled.AccountTree),
-            NavDestination("models", "Models", Icons.Filled.Memory),
-            NavDestination("more", "Tools", Icons.Filled.Apps)
+            NavDestination("models", "Models", Icons.Filled.Memory)
         )
     }
 
@@ -209,29 +216,46 @@ private fun DevxAppRoot(
                     ),
                     title = {
                         Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(
+                                modifier = Modifier
+                                    .size(28.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(DevxColors.AccentBlue),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    "DX",
+                                    color = Color.White,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                            Spacer(Modifier.width(9.dp))
                             Text(
                                 "DEVX AI",
-                                fontSize = 17.sp,
-                                fontWeight = FontWeight.Bold,
+                                fontSize = 16.sp,
+                                fontWeight = FontWeight.SemiBold,
                                 color = DevxColors.TextPrimary
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                "Studio",
-                                fontSize = 13.sp,
-                                color = DevxColors.AccentBlueLight,
-                                fontWeight = FontWeight.Medium
                             )
                         }
                     },
                     actions = {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            modifier = Modifier.padding(end = 12.dp)
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(DevxColors.BgSurface)
+                                .border(
+                                    1.dp,
+                                    if (runtimeState.connected) DevxColors.Success else DevxColors.Border,
+                                    RoundedCornerShape(9.dp)
+                                )
+                                .clickable { activeNav = "models" }
+                                .padding(horizontal = 10.dp, vertical = 6.dp)
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .size(8.dp)
+                                    .size(7.dp)
                                     .clip(CircleShape)
                                     .background(
                                         when {
@@ -244,12 +268,24 @@ private fun DevxAppRoot(
                             Spacer(Modifier.width(6.dp))
                             Text(
                                 text = when {
-                                    settings.offlineMode -> "Airgap"
-                                    runtimeState.connected -> runtimeState.modelName.take(14)
-                                    else -> "No LLM"
+                                    settings.offlineMode -> "Offline"
+                                    runtimeState.connected -> runtimeState.modelName.take(12)
+                                    else -> "Add AI"
                                 },
-                                color = DevxColors.TextSecondary,
-                                fontSize = 11.sp
+                                color = DevxColors.TextPrimary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+
+                        IconButton(
+                            onClick = { activeNav = if (activeNav == "more") "studio" else "more" }
+                        ) {
+                            Icon(
+                                Icons.Filled.Tune,
+                                contentDescription = "Tools & Settings",
+                                tint = if (activeNav == "more") DevxColors.AccentBlueLight else DevxColors.TextSecondary,
+                                modifier = Modifier.size(20.dp)
                             )
                         }
                     }
@@ -279,7 +315,7 @@ private fun DevxAppRoot(
                             label = {
                                 Text(
                                     dest.label,
-                                    fontSize = 10.sp,
+                                    fontSize = 11.sp,
                                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
                                 )
                             },

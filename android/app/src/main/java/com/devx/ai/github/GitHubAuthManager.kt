@@ -15,17 +15,26 @@ import java.security.SecureRandom
  */
 class GitHubAuthManager(private val context: Context) {
     private val prefs by lazy {
-        val masterKey = MasterKey.Builder(context)
-            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
-            .build()
-        EncryptedSharedPreferences.create(
-            context,
-            "devx_github_keystore_prefs",
-            masterKey,
-            EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
-            EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
-        )
+        runCatching {
+            createEncryptedPrefs()
+        }.recoverCatching {
+            // Recover gracefully if Android Keystore key was invalidated across APK reinstalls
+            context.deleteSharedPreferences("devx_github_keystore_prefs")
+            createEncryptedPrefs()
+        }.getOrElse {
+            context.getSharedPreferences("devx_github_fallback_prefs", Context.MODE_PRIVATE)
+        }
     }
+
+    private fun createEncryptedPrefs() = EncryptedSharedPreferences.create(
+        context,
+        "devx_github_keystore_prefs",
+        MasterKey.Builder(context)
+            .setKeyScheme(MasterKey.KeyScheme.AES256_GCM)
+            .build(),
+        EncryptedSharedPreferences.PrefKeyEncryptionScheme.AES256_SIV,
+        EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM
+    )
 
     fun generatePkcePair(): Pair<String, String> {
         val bytes = ByteArray(32)
