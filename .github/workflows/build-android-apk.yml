@@ -27,6 +27,8 @@ jobs:
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.11.1'
 
       - name: Configure Android SDK (native runner sdkmanager)
         shell: bash
@@ -45,11 +47,38 @@ jobs:
             "ndk;27.2.12479018" \
             "cmake;3.22.1"
 
-      - name: Ensure Gradle Wrapper is ready
+      - name: Locate Android Gradle project
+        id: android_project
         shell: bash
         run: |
           set -euo pipefail
-          cd "workspace/devx-ai-android"
+          CANDIDATES=("android" "." "workspace/devx-ai-android")
+          FOUND=""
+          for dir in "${CANDIDATES[@]}"; do
+            if [ -f "$dir/settings.gradle.kts" ] || [ -f "$dir/settings.gradle" ]; then
+              FOUND="$dir"
+              break
+            fi
+          done
+          if [ -z "$FOUND" ]; then
+            FOUND="$(find . -maxdepth 3 \( -name "settings.gradle.kts" -o -name "settings.gradle" \) -not -path "*/node_modules/*" -printf "%h\n" | head -n 1 || true)"
+          fi
+          if [ -z "$FOUND" ]; then
+            echo "ERROR: No Android Gradle project (settings.gradle.kts / settings.gradle) found in repository." >&2
+            exit 1
+          fi
+          FOUND="${FOUND#./}"
+          if [ -z "$FOUND" ]; then
+            FOUND="."
+          fi
+          echo "Using Android project directory: $FOUND"
+          echo "dir=$FOUND" >> "$GITHUB_OUTPUT"
+
+      - name: Ensure Gradle Wrapper is ready
+        shell: bash
+        working-directory: ${{ steps.android_project.outputs.dir }}
+        run: |
+          set -euo pipefail
           if [ ! -f "./gradlew" ]; then
             echo "Bootstrapping Gradle wrapper 8.11.1..."
             gradle wrapper --gradle-version 8.11.1
@@ -58,16 +87,16 @@ jobs:
 
       - name: Build Debug APK
         shell: bash
+        working-directory: ${{ steps.android_project.outputs.dir }}
         run: |
           set -euo pipefail
-          cd "workspace/devx-ai-android"
           ./gradlew :app:assembleDebug --no-daemon --stacktrace
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v6
         with:
           name: devx-ai-debug-apk
-          path: workspace/devx-ai-android/app/build/outputs/apk/debug/*.apk
+          path: ${{ steps.android_project.outputs.dir }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
 
       - name: Check signing secrets availability
@@ -89,6 +118,7 @@ jobs:
       - name: Build Signed Release APK
         if: steps.signing_check.outputs.has_keystore == 'true'
         shell: bash
+        working-directory: ${{ steps.android_project.outputs.dir }}
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -96,7 +126,6 @@ jobs:
           KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-          cd "workspace/devx-ai-android"
           echo "$KEYSTORE_B64" | base64 --decode > app/release-keystore.jks
           ./gradlew :app:assembleRelease --no-daemon \
             -Pandroid.injected.signing.store.file="$(pwd)/app/release-keystore.jks" \
@@ -110,5 +139,5 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: devx-ai-release-apk
-          path: workspace/devx-ai-android/app/build/outputs/apk/release/*.apk
+          path: ${{ steps.android_project.outputs.dir }}/app/build/outputs/apk/release/*.apk
           if-no-files-found: warn

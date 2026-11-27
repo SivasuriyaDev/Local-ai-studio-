@@ -328,10 +328,39 @@ export function buildProjectScaffoldFromPrompt(prompt: string): ScaffoldPlan {
   ];
 
   if (target === 'android') {
+    const pkgSuffix = slugBase.replace(/[^a-z0-9]/g, '') || 'app';
     baseFiles.push(
       {
+        path: 'gradle.properties',
+        content: `org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8\nandroid.useAndroidX=true\nandroid.nonTransitiveRClass=true\nkotlin.code.style=official\n`,
+      },
+      {
+        path: 'settings.gradle.kts',
+        content: `pluginManagement {\n    repositories {\n        google()\n        mavenCentral()\n        gradlePluginPortal()\n    }\n}\ndependencyResolutionManagement {\n    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)\n    repositories {\n        google()\n        mavenCentral()\n    }\n}\nrootProject.name = "${slugBase}"\ninclude(":app")\n`,
+      },
+      {
+        path: 'build.gradle.kts',
+        content: `plugins {\n    id("com.android.application") version "8.7.2" apply false\n    id("org.jetbrains.kotlin.android") version "2.0.21" apply false\n    id("org.jetbrains.kotlin.plugin.compose") version "2.0.21" apply false\n}\n`,
+      },
+      {
+        path: 'app/proguard-rules.pro',
+        content: `# ProGuard rules for ${slugBase}\n`,
+      },
+      {
         path: 'app/build.gradle.kts',
-        content: `plugins {\n    id("com.android.application")\n    id("org.jetbrains.kotlin.android")\n}\n\nandroid {\n    namespace = "com.devx.${slugBase.replace(/[^a-z0-9]/g, '')}"\n    compileSdk = 35\n    defaultConfig {\n        applicationId = "com.devx.${slugBase.replace(/[^a-z0-9]/g, '')}"\n        minSdk = 26\n        targetSdk = 35\n        versionCode = 1\n        versionName = "1.0.0"\n    }\n    buildFeatures { compose = true }\n}\n`,
+        content: `plugins {\n    id("com.android.application")\n    id("org.jetbrains.kotlin.android")\n    id("org.jetbrains.kotlin.plugin.compose")\n}\n\nandroid {\n    namespace = "com.devx.${pkgSuffix}"\n    compileSdk = 35\n    defaultConfig {\n        applicationId = "com.devx.${pkgSuffix}"\n        minSdk = 26\n        targetSdk = 35\n        versionCode = 1\n        versionName = "1.0.0"\n    }\n    buildTypes {\n        release {\n            isMinifyEnabled = false\n            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")\n        }\n    }\n    buildFeatures { compose = true }\n    compileOptions {\n        sourceCompatibility = JavaVersion.VERSION_17\n        targetCompatibility = JavaVersion.VERSION_17\n    }\n    kotlinOptions { jvmTarget = "17" }\n}\n\ndependencies {\n    val composeBom = platform("androidx.compose:compose-bom:2024.10.01")\n    implementation(composeBom)\n    implementation("androidx.core:core-ktx:1.15.0")\n    implementation("androidx.activity:activity-compose:1.9.3")\n    implementation("androidx.compose.ui:ui")\n    implementation("androidx.compose.material3:material3")\n}\n`,
+      },
+      {
+        path: 'app/src/main/AndroidManifest.xml',
+        content: `<?xml version="1.0" encoding="utf-8"?>\n<manifest xmlns:android="http://schemas.android.com/apk/res/android">\n    <application\n        android:allowBackup="false"\n        android:label="${slugBase}"\n        android:supportsRtl="true"\n        android:theme="@style/Theme.App">\n        <activity\n            android:name=".MainActivity"\n            android:exported="true">\n            <intent-filter>\n                <action android:name="android.intent.action.MAIN" />\n                <category android:name="android.intent.category.LAUNCHER" />\n            </intent-filter>\n        </activity>\n    </application>\n</manifest>\n`,
+      },
+      {
+        path: 'app/src/main/res/values/themes.xml',
+        content: `<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <style name="Theme.App" parent="android:Theme.Material.NoActionBar" />\n</resources>\n`,
+      },
+      {
+        path: `app/src/main/java/com/devx/${pkgSuffix}/MainActivity.kt`,
+        content: `package com.devx.${pkgSuffix}\n\nimport android.os.Bundle\nimport androidx.activity.ComponentActivity\nimport androidx.activity.compose.setContent\nimport androidx.compose.foundation.layout.padding\nimport androidx.compose.material3.ExperimentalMaterial3Api\nimport androidx.compose.material3.MaterialTheme\nimport androidx.compose.material3.Scaffold\nimport androidx.compose.material3.Text\nimport androidx.compose.material3.TopAppBar\nimport androidx.compose.material3.darkColorScheme\nimport androidx.compose.ui.Modifier\nimport androidx.compose.ui.unit.dp\n\nclass MainActivity : ComponentActivity() {\n    @OptIn(ExperimentalMaterial3Api::class)\n    override fun onCreate(savedInstanceState: Bundle?) {\n        super.onCreate(savedInstanceState)\n        setContent {\n            MaterialTheme(colorScheme = darkColorScheme()) {\n                Scaffold(topBar = { TopAppBar(title = { Text("${slugBase}") }) }) { pad ->\n                    Text(\n                        text = "${safePromptHtml}",\n                        modifier = Modifier.padding(pad).padding(16.dp)\n                    )\n                }\n            }\n        }\n    }\n}\n`,
       },
       {
         path: 'gradle/wrapper/gradle-wrapper.properties',

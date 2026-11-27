@@ -4,8 +4,15 @@ import path from 'node:path';
 import { generateAndroidApkWorkflowYaml } from '../src/lib/androidWorkflow';
 
 export const WORKSPACE_ROOT = path.resolve(process.cwd(), 'workspace');
+export const COMMITTED_ANDROID_ROOT = path.resolve(process.cwd(), 'android');
 
-const ANDROID_PROJECT_FILES: Record<string, string> = {
+export const ANDROID_PROJECT_FILES: Record<string, string> = {
+  'gradle.properties': `org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+android.useAndroidX=true
+android.nonTransitiveRClass=true
+kotlin.code.style=official
+`,
+
   'settings.gradle.kts': `pluginManagement {
     repositories {
         google()
@@ -32,6 +39,13 @@ include(":app")
 }
 `,
 
+  'app/proguard-rules.pro': `# Keep DEVX AI JNI native bridge methods
+-keep class com.devx.ai.engine.LlamaBridge { *; }
+-keep class com.devx.ai.data.** { *; }
+-dontwarn org.eclipse.jgit.**
+-dontwarn java.lang.management.**
+`,
+
   'app/build.gradle.kts': `plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -42,6 +56,7 @@ include(":app")
 android {
     namespace = "com.devx.ai"
     compileSdk = 35
+    ndkVersion = "27.2.12479018"
 
     defaultConfig {
         applicationId = "com.devx.ai"
@@ -86,6 +101,19 @@ android {
         }
     }
 
+    packaging {
+        resources {
+            excludes += setOf(
+                "/META-INF/{AL2.0,LGPL2.1}",
+                "META-INF/DEPENDENCIES",
+                "META-INF/LICENSE*",
+                "META-INF/NOTICE*",
+                "META-INF/INDEX.LIST",
+                "plugin.properties"
+            )
+        }
+    }
+
     buildFeatures {
         compose = true
         buildConfig = true
@@ -107,6 +135,7 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
     implementation("androidx.activity:activity-compose:1.9.3")
+    implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
     implementation("androidx.navigation:navigation-compose:2.8.4")
@@ -140,7 +169,7 @@ dependencies {
         android:label="DEVX AI"
         android:largeHeap="true"
         android:supportsRtl="true"
-        android:theme="@style/Theme.Material3.Dark.NoActionBar">
+        android:theme="@style/Theme.DevxAi">
         <activity
             android:name=".MainActivity"
             android:exported="true"
@@ -484,38 +513,125 @@ abstract class DevxDatabase : RoomDatabase() {
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.*
-import androidx.compose.runtime.*
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.dp
+import com.devx.ai.engine.LlamaBridge
 
-private val DevxDarkScheme = darkColorScheme(
-    primary = Color(0xFF3B82F6),
-    background = Color(0xFF0B0E14),
-    surface = Color(0xFF12161F),
-    onBackground = Color(0xFFE6EDF3),
-    onSurface = Color(0xFFE6EDF3)
+private val DevxStudioDarkScheme = darkColorScheme(
+    primary = Color(0xFF8AB4F8),
+    background = Color(0xFF131314),
+    surface = Color(0xFF1E1F20),
+    onBackground = Color(0xFFE3E3E3),
+    onSurface = Color(0xFFE3E3E3)
 )
 
 class MainActivity : ComponentActivity() {
+    @OptIn(ExperimentalMaterial3Api::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val llamaBridge = LlamaBridge(applicationContext)
+        val (availMb, totalMb) = llamaBridge.getMemorySnapshotMb()
+
         setContent {
-            MaterialTheme(colorScheme = DevxDarkScheme) {
-                var activeTab by remember { mutableStateOf("Home") }
+            MaterialTheme(colorScheme = DevxStudioDarkScheme) {
+                val tabs = listOf("Studio", "Chat", "GitHub", "Models")
+                var activeTab by remember { mutableStateOf("Studio") }
+
                 Scaffold(
                     modifier = Modifier.fillMaxSize(),
                     containerColor = MaterialTheme.colorScheme.background,
                     topBar = {
-                        TopAppBar(title = { Text("DEVX AI — \$activeTab") })
+                        TopAppBar(
+                            title = { Text("DEVX AI · \$activeTab") },
+                            colors = TopAppBarDefaults.topAppBarColors(
+                                containerColor = Color(0xFF18191B),
+                                titleContentColor = Color(0xFFE3E3E3)
+                            )
+                        )
+                    },
+                    bottomBar = {
+                        NavigationBar(containerColor = Color(0xFF18191B)) {
+                            tabs.forEach { tab ->
+                                NavigationBarItem(
+                                    selected = activeTab == tab,
+                                    onClick = { activeTab = tab },
+                                    icon = { Text(tab.take(1)) },
+                                    label = { Text(tab) }
+                                )
+                            }
+                        }
                     }
                 ) { padding ->
-                    Text(
-                        text = "DEVX AI Local Android Runtime Ready. Load a quantized GGUF model to begin offline inference.",
-                        modifier = Modifier.padding(padding)
-                    )
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(padding)
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = CardDefaults.cardColors(containerColor = Color(0xFF1E1F20))
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "On-Device llama.cpp Runtime",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = Color.White
+                                )
+                                Text(
+                                    text = "Device RAM: \${availMb}MB available / \${totalMb}MB total. Load a quantized GGUF model (Q4_K_M) for offline inference.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color(0xFF9AA0A6)
+                                )
+                            }
+                        }
+
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            colors = CardDefaults.cardColors(containerColor = Color(0xFF1E1F20))
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = "Active Module: \$activeTab",
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = Color(0xFF8AB4F8)
+                                )
+                                Text(
+                                    text = "Includes Eclipse JGit engine, GitHub OAuth2 PKCE Keystore storage, Room SQLite RAG memory, and 6GB RAM safety guards.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Color(0xFFC4C7C5)
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -543,11 +659,11 @@ class RagRetrievalTest {
   'docs/BUILD_INSTRUCTIONS.md': `# DEVX AI — Android APK Build Instructions
 
 ## Prerequisites
-- Android Studio Ladybug (2024.2+) or Gradle 8.9+
-- Android SDK Platform 35 + NDK r27 (arm64-v8a) + CMake 3.22.1
+- Android Studio Ladybug (2024.2+) or Gradle 8.11.1+
+- Android SDK Platform 35 + NDK r27 (27.2.12479018) + CMake 3.22.1
 - JDK 17
 
-## Step 1: Sync llama.cpp Native Engine
+## Step 1: Sync llama.cpp Native Engine (Optional for Full Native Inference)
 \`\`\`bash
 mkdir -p third_party
 git clone --depth 1 https://github.com/ggerganov/llama.cpp third_party/llama.cpp
@@ -586,6 +702,7 @@ git clone --depth 1 https://github.com/ggerganov/llama.cpp third_party/llama.cpp
 4. **Local RAG Memory**: SQLite + Room persistent knowledge store using offline TF-IDF/cosine similarity retrieval. Retrieving documents augments prompts and does not retrain model weights.
 5. **Permission & Sandbox Layer**: Mandatory approval gates for file deletion, external downloads, dependency installation, destructive terminal commands, and remote Git pushes.
 `,
+
   'gradle/wrapper/gradle-wrapper.properties': `distributionBase=GRADLE_USER_HOME
 distributionPath=wrapper/dists
 distributionUrl=https\\://services.gradle.org/distributions/gradle-8.11.1-bin.zip
@@ -597,7 +714,7 @@ zipStorePath=wrapper/dists
 
   'app/src/main/res/values/themes.xml': `<?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.Material3.Dark.NoActionBar" parent="android:Theme.Material.NoActionBar">
+    <style name="Theme.DevxAi" parent="android:Theme.Material.NoActionBar">
         <item name="android:statusBarColor">#131314</item>
         <item name="android:navigationBarColor">#131314</item>
     </style>
@@ -678,6 +795,17 @@ zipStorePath=wrapper/dists
 `,
 };
 
+const CRITICAL_CI_FILES = new Set([
+  'gradle.properties',
+  'app/proguard-rules.pro',
+  'app/build.gradle.kts',
+  'app/src/main/AndroidManifest.xml',
+  'app/src/main/res/values/themes.xml',
+  'app/src/main/java/com/devx/ai/MainActivity.kt',
+  '.github/workflows/build-android-apk.yml',
+  'gradle/wrapper/gradle-wrapper.properties',
+]);
+
 export function ensureAndroidSeedProject(): void {
   fs.mkdirSync(WORKSPACE_ROOT, { recursive: true });
   const androidDir = path.join(WORKSPACE_ROOT, 'devx-ai-android');
@@ -686,7 +814,7 @@ export function ensureAndroidSeedProject(): void {
 
   for (const [relPath, content] of Object.entries(ANDROID_PROJECT_FILES)) {
     const fullPath = path.join(androidDir, relPath);
-    if (isNew || !fs.existsSync(fullPath)) {
+    if (isNew || !fs.existsSync(fullPath) || CRITICAL_CI_FILES.has(relPath)) {
       fs.mkdirSync(path.dirname(fullPath), { recursive: true });
       fs.writeFileSync(fullPath, content, 'utf8');
     }

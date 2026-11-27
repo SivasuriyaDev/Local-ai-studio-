@@ -19,6 +19,9 @@ test('generateAndroidApkWorkflowYaml produces zero errors and zero deprecation w
   assert.match(yaml, /actions\/checkout@v6/);
   assert.match(yaml, /actions\/setup-java@v5/);
   assert.match(yaml, /gradle\/actions\/setup-gradle@v6/);
+  assert.match(yaml, /gradle-version:\s*'8\.11\.1'/);
+  assert.match(yaml, /id:\s*android_project/);
+  assert.match(yaml, /working-directory:\s*\$\{\{\s*steps\.android_project\.outputs\.dir\s*\}\}/);
   assert.match(yaml, /actions\/upload-artifact@v6/);
   assert.ok(!yaml.includes('android-actions/setup-android'));
   assert.ok(!/^\s*if:.*secrets\./m.test(yaml));

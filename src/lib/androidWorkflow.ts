@@ -26,13 +26,19 @@ export interface AndroidWorkflowOptions {
  * 2. Uses Node.js 24 native actions (`actions/checkout@v6`, `actions/setup-java@v5`,
  *    `gradle/actions/setup-gradle@v6`, `actions/upload-artifact@v6`) — zero Node 20 warnings.
  * 3. Uses pre-installed `$ANDROID_HOME` sdkmanager directly instead of deprecated `android-actions/setup-android@v3`.
- * 4. Auto-bootstraps `./gradlew` if missing and ensures executable permissions before building.
+ * 4. Auto-detects the Android Gradle project directory (`android`, `.`, or nested `settings.gradle.kts`)
+ *    so `cd` never fails with "No such file or directory".
+ * 5. Pins Gradle 8.11.1 via `setup-gradle@v6` and auto-bootstraps `./gradlew` + `chmod +x`.
  */
 export function generateAndroidApkWorkflowYaml(options: AndroidWorkflowOptions): string {
   const safeName = options.appName.replace(/[^a-zA-Z0-9 ._-]/g, '').trim() || 'Android App';
-  const workDir = options.workingDirectory?.replace(/^\/+|\/+$/g, '') || '.';
-  const cdPrefix = workDir !== '.' ? `          cd "${workDir}"\n` : '';
-  const artifactRoot = workDir !== '.' ? `${workDir}/app/build/outputs/apk` : 'app/build/outputs/apk';
+  const preferredDir = options.workingDirectory?.replace(/^\/+|\/+$/g, '') || '.';
+  const candidateList = Array.from(
+    new Set([preferredDir, 'android', '.', 'workspace/devx-ai-android']),
+  )
+    .map((d) => `"${d}"`)
+    .join(' ');
+
   const ndkInstallLine = options.includeNdkCmake
     ? `            "ndk;27.2.12479018" \\\n            "cmake;3.22.1"`
     : `            "extras;android;m2repository"`;
@@ -66,6 +72,8 @@ jobs:
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '8.11.1'
 
       - name: Configure Android SDK (native runner sdkmanager)
         shell: bash
@@ -83,11 +91,39 @@ jobs:
             "build-tools;35.0.0" \\
 ${ndkInstallLine}
 
-      - name: Ensure Gradle Wrapper is ready
+      - name: Locate Android Gradle project
+        id: android_project
         shell: bash
         run: |
           set -euo pipefail
-${cdPrefix}          if [ ! -f "./gradlew" ]; then
+          CANDIDATES=(${candidateList})
+          FOUND=""
+          for dir in "\${CANDIDATES[@]}"; do
+            if [ -f "\$dir/settings.gradle.kts" ] || [ -f "\$dir/settings.gradle" ]; then
+              FOUND="\$dir"
+              break
+            fi
+          done
+          if [ -z "\$FOUND" ]; then
+            FOUND="\$(find . -maxdepth 3 \\( -name "settings.gradle.kts" -o -name "settings.gradle" \\) -not -path "*/node_modules/*" -printf "%h\\n" | head -n 1 || true)"
+          fi
+          if [ -z "\$FOUND" ]; then
+            echo "ERROR: No Android Gradle project (settings.gradle.kts / settings.gradle) found in repository." >&2
+            exit 1
+          fi
+          FOUND="\${FOUND#./}"
+          if [ -z "\$FOUND" ]; then
+            FOUND="."
+          fi
+          echo "Using Android project directory: \$FOUND"
+          echo "dir=\$FOUND" >> "\$GITHUB_OUTPUT"
+
+      - name: Ensure Gradle Wrapper is ready
+        shell: bash
+        working-directory: \${{ steps.android_project.outputs.dir }}
+        run: |
+          set -euo pipefail
+          if [ ! -f "./gradlew" ]; then
             echo "Bootstrapping Gradle wrapper 8.11.1..."
             gradle wrapper --gradle-version 8.11.1
           fi
@@ -95,15 +131,16 @@ ${cdPrefix}          if [ ! -f "./gradlew" ]; then
 
       - name: Build Debug APK
         shell: bash
+        working-directory: \${{ steps.android_project.outputs.dir }}
         run: |
           set -euo pipefail
-${cdPrefix}          ./gradlew :app:assembleDebug --no-daemon --stacktrace
+          ./gradlew :app:assembleDebug --no-daemon --stacktrace
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v6
         with:
           name: ${safeName.toLowerCase().replace(/[^a-z0-9-]+/g, '-')}-debug-apk
-          path: ${artifactRoot}/debug/*.apk
+          path: \${{ steps.android_project.outputs.dir }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
 
       - name: Check signing secrets availability
@@ -125,6 +162,7 @@ ${cdPrefix}          ./gradlew :app:assembleDebug --no-daemon --stacktrace
       - name: Build Signed Release APK
         if: steps.signing_check.outputs.has_keystore == 'true'
         shell: bash
+        working-directory: \${{ steps.android_project.outputs.dir }}
         env:
           KEYSTORE_B64: \${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           KEYSTORE_PASS: \${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -132,7 +170,7 @@ ${cdPrefix}          ./gradlew :app:assembleDebug --no-daemon --stacktrace
           KEY_PASS: \${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -euo pipefail
-${cdPrefix}          echo "\$KEYSTORE_B64" | base64 --decode > app/release-keystore.jks
+          echo "\$KEYSTORE_B64" | base64 --decode > app/release-keystore.jks
           ./gradlew :app:assembleRelease --no-daemon \\
             -Pandroid.injected.signing.store.file="\$(pwd)/app/release-keystore.jks" \\
             -Pandroid.injected.signing.store.password="\$KEYSTORE_PASS" \\
@@ -145,7 +183,7 @@ ${cdPrefix}          echo "\$KEYSTORE_B64" | base64 --decode > app/release-keyst
         uses: actions/upload-artifact@v6
         with:
           name: ${safeName.toLowerCase().replace(/[^a-z0-9-]+/g, '-')}-release-apk
-          path: ${artifactRoot}/release/*.apk
+          path: \${{ steps.android_project.outputs.dir }}/app/build/outputs/apk/release/*.apk
           if-no-files-found: warn
 `;
 }
