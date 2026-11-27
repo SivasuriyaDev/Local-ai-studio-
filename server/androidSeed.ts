@@ -806,13 +806,40 @@ const CRITICAL_CI_FILES = new Set([
   'gradle/wrapper/gradle-wrapper.properties',
 ]);
 
+function copyDirRecursive(srcDir: string, destDir: string): void {
+  if (!fs.existsSync(srcDir)) return;
+  for (const entry of fs.readdirSync(srcDir, { withFileTypes: true })) {
+    if (entry.name === '.git' || entry.name === 'build' || entry.name === '.gradle') continue;
+    const srcPath = path.join(srcDir, entry.name);
+    const destPath = path.join(destDir, entry.name);
+    if (entry.isDirectory()) {
+      fs.mkdirSync(destPath, { recursive: true });
+      copyDirRecursive(srcPath, destPath);
+    } else if (entry.isFile()) {
+      fs.mkdirSync(path.dirname(destPath), { recursive: true });
+      fs.copyFileSync(srcPath, destPath);
+    }
+  }
+}
+
 export function ensureAndroidSeedProject(): void {
   fs.mkdirSync(WORKSPACE_ROOT, { recursive: true });
   const androidDir = path.join(WORKSPACE_ROOT, 'devx-ai-android');
   const isNew = !fs.existsSync(androidDir);
   fs.mkdirSync(androidDir, { recursive: true });
 
-  for (const [relPath, content] of Object.entries(ANDROID_PROJECT_FILES)) {
+  // Sync the real native Android Kotlin/Compose project from committed /android/ directory
+  if (fs.existsSync(COMMITTED_ANDROID_ROOT)) {
+    copyDirRecursive(COMMITTED_ANDROID_ROOT, androidDir);
+  }
+
+  // Ensure web preview HTML and GitHub Actions APK workflow exist inside workspace/devx-ai-android
+  const extraFiles: Record<string, string> = {
+    '.github/workflows/build-android-apk.yml': ANDROID_PROJECT_FILES['.github/workflows/build-android-apk.yml'],
+    'preview/index.html': ANDROID_PROJECT_FILES['preview/index.html'],
+  };
+
+  for (const [relPath, content] of Object.entries(extraFiles)) {
     const fullPath = path.join(androidDir, relPath);
     if (isNew || !fs.existsSync(fullPath) || CRITICAL_CI_FILES.has(relPath)) {
       fs.mkdirSync(path.dirname(fullPath), { recursive: true });

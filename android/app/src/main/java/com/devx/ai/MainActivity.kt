@@ -3,126 +3,349 @@ package com.devx.ai
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AccountTree
+import androidx.compose.material.icons.filled.Apps
+import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.ChatBubbleOutline
+import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
-import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.devx.ai.data.AuditLogEntity
+import com.devx.ai.data.DevxDatabase
+import com.devx.ai.data.SettingsStore
+import com.devx.ai.engine.ActiveRuntimeState
 import com.devx.ai.engine.LlamaBridge
+import com.devx.ai.engine.LocalInferenceClient
+import com.devx.ai.git.JGitManager
+import com.devx.ai.github.GitHubApiClient
+import com.devx.ai.github.GitHubAuthManager
+import com.devx.ai.research.ResearchClient
+import com.devx.ai.terminal.LocalShellRunner
+import com.devx.ai.ui.ChatScreen
+import com.devx.ai.ui.DevxColors
+import com.devx.ai.ui.DevxTheme
+import com.devx.ai.ui.GitHubScreen
+import com.devx.ai.ui.ModelsScreen
+import com.devx.ai.ui.MoreToolsScreen
+import com.devx.ai.ui.StudioScreen
+import com.devx.ai.workspace.WorkspaceManager
+import com.devx.ai.workspace.WorkspaceProject
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
-private val DevxStudioDarkScheme = darkColorScheme(
-    primary = Color(0xFF8AB4F8),
-    background = Color(0xFF131314),
-    surface = Color(0xFF1E1F20),
-    onBackground = Color(0xFFE3E3E3),
-    onSurface = Color(0xFFE3E3E3)
+private data class NavDestination(
+    val id: String,
+    val label: String,
+    val icon: ImageVector
 )
 
 class MainActivity : ComponentActivity() {
-    @OptIn(ExperimentalMaterial3Api::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        val db = DevxDatabase.getInstance(applicationContext)
+        val settingsStore = SettingsStore(applicationContext)
         val llamaBridge = LlamaBridge(applicationContext)
-        val (availMb, totalMb) = llamaBridge.getMemorySnapshotMb()
+        val inferenceClient = LocalInferenceClient(applicationContext)
+        val gitManager = JGitManager()
+        val authManager = GitHubAuthManager(applicationContext)
+        val githubApi = GitHubApiClient()
+        val researchClient = ResearchClient()
+        val workspaceManager = WorkspaceManager(applicationContext, gitManager)
+        val shellRunner = LocalShellRunner(gitManager)
 
         setContent {
-            MaterialTheme(colorScheme = DevxStudioDarkScheme) {
-                val tabs = listOf("Studio", "Chat", "GitHub", "Models")
-                var activeTab by remember { mutableStateOf("Studio") }
+            DevxTheme {
+                DevxAppRoot(
+                    db = db,
+                    settingsStore = settingsStore,
+                    llamaBridge = llamaBridge,
+                    inferenceClient = inferenceClient,
+                    gitManager = gitManager,
+                    authManager = authManager,
+                    githubApi = githubApi,
+                    researchClient = researchClient,
+                    workspaceManager = workspaceManager,
+                    shellRunner = shellRunner
+                )
+            }
+        }
+    }
+}
 
-                Scaffold(
-                    modifier = Modifier.fillMaxSize(),
-                    containerColor = MaterialTheme.colorScheme.background,
-                    topBar = {
-                        TopAppBar(
-                            title = { Text("DEVX AI · $activeTab") },
-                            colors = TopAppBarDefaults.topAppBarColors(
-                                containerColor = Color(0xFF18191B),
-                                titleContentColor = Color(0xFFE3E3E3)
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun DevxAppRoot(
+    db: DevxDatabase,
+    settingsStore: SettingsStore,
+    llamaBridge: LlamaBridge,
+    inferenceClient: LocalInferenceClient,
+    gitManager: JGitManager,
+    authManager: GitHubAuthManager,
+    githubApi: GitHubApiClient,
+    researchClient: ResearchClient,
+    workspaceManager: WorkspaceManager,
+    shellRunner: LocalShellRunner
+) {
+    val scope = rememberCoroutineScope()
+
+    var activeNav by remember { mutableStateOf("studio") }
+    var settings by remember { mutableStateOf(settingsStore.load()) }
+    var runtimeState by remember { mutableStateOf(ActiveRuntimeState()) }
+    var projects by remember { mutableStateOf<List<WorkspaceProject>>(emptyList()) }
+    var selectedProjectId by remember { mutableStateOf("") }
+
+    fun refreshProjects() {
+        scope.launch {
+            val list = withContext(Dispatchers.IO) { workspaceManager.listProjects() }
+            projects = list
+            if (selectedProjectId.isBlank() || list.none { it.id == selectedProjectId }) {
+                selectedProjectId = list.firstOrNull()?.id.orEmpty()
+            }
+        }
+    }
+
+    fun recordAudit(action: String, category: String, detail: String, outcome: String) {
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                db.auditDao().insert(
+                    AuditLogEntity(
+                        action = action,
+                        category = category,
+                        detail = detail,
+                        outcome = outcome
+                    )
+                )
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) {
+            DevxDatabase.seedDefaultsIfEmpty(db)
+            workspaceManager.ensureDefaultProject()
+        }
+        refreshProjects()
+        // Auto-probe local llama-server / Ollama silently if running on phone
+        if (settings.localEndpointUrl.isNotBlank()) {
+            inferenceClient.probeLocalServer(settings.localEndpointUrl).onSuccess { modelId ->
+                runtimeState = ActiveRuntimeState(
+                    connected = true,
+                    mode = "local_http",
+                    modelName = modelId,
+                    endpointUrl = settings.localEndpointUrl,
+                    statusMessage = "Connected to $modelId"
+                )
+            }
+        }
+    }
+
+    val destinations = remember {
+        listOf(
+            NavDestination("studio", "Studio", Icons.Filled.AutoAwesome),
+            NavDestination("chat", "Chat", Icons.Filled.ChatBubbleOutline),
+            NavDestination("github", "GitHub", Icons.Filled.AccountTree),
+            NavDestination("models", "Models", Icons.Filled.Memory),
+            NavDestination("more", "Tools", Icons.Filled.Apps)
+        )
+    }
+
+    Scaffold(
+        containerColor = DevxColors.BgCanvas,
+        topBar = {
+            Column {
+                TopAppBar(
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = DevxColors.BgRail,
+                        titleContentColor = DevxColors.TextPrimary
+                    ),
+                    title = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                "DEVX AI",
+                                fontSize = 17.sp,
+                                fontWeight = FontWeight.Bold,
+                                color = DevxColors.TextPrimary
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                "Studio",
+                                fontSize = 13.sp,
+                                color = DevxColors.AccentBlueLight,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    },
+                    actions = {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(end = 12.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(
+                                        when {
+                                            settings.offlineMode -> DevxColors.Warning
+                                            runtimeState.connected -> DevxColors.Success
+                                            else -> DevxColors.TextMuted
+                                        }
+                                    )
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = when {
+                                    settings.offlineMode -> "Airgap"
+                                    runtimeState.connected -> runtimeState.modelName.take(14)
+                                    else -> "No LLM"
+                                },
+                                color = DevxColors.TextSecondary,
+                                fontSize = 11.sp
+                            )
+                        }
+                    }
+                )
+                HorizontalDivider(color = DevxColors.Border)
+            }
+        },
+        bottomBar = {
+            Column {
+                HorizontalDivider(color = DevxColors.Border)
+                NavigationBar(
+                    containerColor = DevxColors.BgRail,
+                    tonalElevation = 0.dp
+                ) {
+                    destinations.forEach { dest ->
+                        val selected = activeNav == dest.id
+                        NavigationBarItem(
+                            selected = selected,
+                            onClick = { activeNav = dest.id },
+                            icon = {
+                                Icon(
+                                    dest.icon,
+                                    contentDescription = dest.label,
+                                    modifier = Modifier.size(21.dp)
+                                )
+                            },
+                            label = {
+                                Text(
+                                    dest.label,
+                                    fontSize = 10.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+                                )
+                            },
+                            colors = NavigationBarItemDefaults.colors(
+                                selectedIconColor = DevxColors.AccentBlueLight,
+                                selectedTextColor = DevxColors.AccentBlueLight,
+                                indicatorColor = DevxColors.AccentBlueBg,
+                                unselectedIconColor = DevxColors.TextSecondary,
+                                unselectedTextColor = DevxColors.TextSecondary
                             )
                         )
-                    },
-                    bottomBar = {
-                        NavigationBar(containerColor = Color(0xFF18191B)) {
-                            tabs.forEach { tab ->
-                                NavigationBarItem(
-                                    selected = activeTab == tab,
-                                    onClick = { activeTab = tab },
-                                    icon = { Text(tab.take(1)) },
-                                    label = { Text(tab) }
-                                )
-                            }
-                        }
-                    }
-                ) { padding ->
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(padding)
-                            .padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        Card(
-                            modifier = Modifier.fillMaxWidth(),
-                            colors = CardDefaults.cardColors(containerColor = Color(0xFF1E1F20))
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(16.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Text(
-                                    text = "On-Device llama.cpp Runtime",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = Color.White
-                                )
-                                Text(
-                                    text = "Device RAM: ${availMb}MB available / ${totalMb}MB total. Load a quantized GGUF model (Q4_K_M) for offline inference.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = Color(0xFF9AA0A6)
-                                )
-                            }
-                        }
-
-                        Card(
-                            modifier = Modifier.fillMaxWidth(),
-                            colors = CardDefaults.cardColors(containerColor = Color(0xFF1E1F20))
-                        ) {
-                            Column(
-                                modifier = Modifier.padding(16.dp),
-                                verticalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                Text(
-                                    text = "Active Module: $activeTab",
-                                    style = MaterialTheme.typography.titleSmall,
-                                    color = Color(0xFF8AB4F8)
-                                )
-                                Text(
-                                    text = "Includes Eclipse JGit engine, GitHub OAuth2 PKCE Keystore storage, Room SQLite RAG memory, and 6GB RAM safety guards.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = Color(0xFFC4C7C5)
-                                )
-                            }
-                        }
                     }
                 }
+            }
+        }
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+        ) {
+            when (activeNav) {
+                "studio" -> StudioScreen(
+                    workspaceManager = workspaceManager,
+                    settings = settings,
+                    selectedProjectId = selectedProjectId,
+                    projects = projects,
+                    onSelectProject = { selectedProjectId = it },
+                    onProjectsChanged = { refreshProjects() },
+                    onAudit = ::recordAudit
+                )
+
+                "chat" -> ChatScreen(
+                    db = db,
+                    inferenceClient = inferenceClient,
+                    runtimeState = runtimeState,
+                    settings = settings,
+                    onOpenModels = { activeNav = "models" },
+                    onAudit = ::recordAudit
+                )
+
+                "github" -> GitHubScreen(
+                    gitManager = gitManager,
+                    authManager = authManager,
+                    apiClient = githubApi,
+                    workspaceManager = workspaceManager,
+                    settings = settings,
+                    selectedProjectId = selectedProjectId,
+                    onSelectProject = { selectedProjectId = it },
+                    onProjectsChanged = { refreshProjects() },
+                    onAudit = ::recordAudit
+                )
+
+                "models" -> ModelsScreen(
+                    llamaBridge = llamaBridge,
+                    inferenceClient = inferenceClient,
+                    settings = settings,
+                    runtimeState = runtimeState,
+                    onUpdateSettings = { updated ->
+                        settings = updated
+                        settingsStore.save(updated)
+                    },
+                    onUpdateRuntime = { runtimeState = it },
+                    onAudit = ::recordAudit
+                )
+
+                "more" -> MoreToolsScreen(
+                    db = db,
+                    researchClient = researchClient,
+                    shellRunner = shellRunner,
+                    workspaceManager = workspaceManager,
+                    settings = settings,
+                    selectedProjectId = selectedProjectId,
+                    onUpdateSettings = { updated ->
+                        settings = updated
+                        settingsStore.save(updated)
+                    },
+                    onAudit = ::recordAudit
+                )
             }
         }
     }
