@@ -191,7 +191,6 @@ private fun DevxAppRoot(
     LaunchedEffect(Unit) {
         withContext(Dispatchers.IO) {
             runCatching { DevxDatabase.seedDefaultsIfEmpty(db) }
-            runCatching { workspaceManager.ensureDefaultProject() }
         }
         refreshProjects()
         if (settings.localEndpointUrl.isNotBlank()) {
@@ -381,6 +380,7 @@ private fun DevxAppRoot(
                     projects = projects,
                     onSelectProject = { persistSelectedProject(it) },
                     onProjectsChanged = { refreshProjects() },
+                    onOpenModels = { activeNav = "models" },
                     onAudit = { a, c, d, o -> recordAudit(a, c, d, o) }
                 )
 
@@ -400,11 +400,16 @@ private fun DevxAppRoot(
                     },
                     onOpenModels = { activeNav = "models" },
                     onPreviewHtml = { html ->
-                        val targetProject = selectedProjectId.ifBlank { "devx-starter-app" }
                         scope.launch {
-                            withContext(Dispatchers.IO) {
-                                workspaceManager.writeFile(targetProject, "preview/index.html", html)
+                            val targetProject = if (selectedProjectId.isNotBlank()) {
+                                selectedProjectId
+                            } else {
+                                withContext(Dispatchers.IO) { workspaceManager.createEmptyProject("chat-preview") }.id
                             }
+                            withContext(Dispatchers.IO) {
+                                workspaceManager.writeFile(targetProject, "index.html", html)
+                            }
+                            refreshProjects()
                             persistSelectedProject(targetProject)
                             studioTab = "preview"
                             activeNav = "studio"

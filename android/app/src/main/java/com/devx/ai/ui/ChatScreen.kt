@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -31,11 +32,13 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Send
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -44,6 +47,8 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -65,6 +70,7 @@ import com.devx.ai.data.ChatSessionEntity
 import com.devx.ai.data.DevxDatabase
 import com.devx.ai.data.DevxSettings
 import com.devx.ai.engine.ActiveRuntimeState
+import com.devx.ai.engine.AiCodeParser
 import com.devx.ai.engine.ChatTurn
 import com.devx.ai.engine.LlamaBridge
 import com.devx.ai.engine.LocalInferenceClient
@@ -72,6 +78,7 @@ import com.devx.ai.rag.LocalRagEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.Locale
 import java.util.UUID
 
 @Composable
@@ -90,6 +97,7 @@ fun ChatScreen(
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
+    val listState = rememberLazyListState()
 
     var sessions by remember { mutableStateOf<List<ChatSessionEntity>>(emptyList()) }
     var activeSessionId by remember { mutableStateOf<String?>(null) }
@@ -100,6 +108,9 @@ fun ChatScreen(
     var attachedFileName by remember { mutableStateOf<String?>(null) }
     var attachedText by remember { mutableStateOf("") }
     var isSending by remember { mutableStateOf(false) }
+    var streamingReply by remember { mutableStateOf("") }
+    var streamTokenCount by remember { mutableIntStateOf(0) }
+    var streamTps by remember { mutableFloatStateOf(0f) }
 
     val attachLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -107,7 +118,7 @@ fun ChatScreen(
         if (uri != null) {
             scope.launch(Dispatchers.IO) {
                 val text = runCatching {
-                    context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText().take(6000) }.orEmpty()
+                    context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText().take(4000) }.orEmpty()
                 }.getOrDefault("")
                 withContext(Dispatchers.Main) {
                     attachedFileName = uri.lastPathSegment?.substringAfterLast('/') ?: "document.txt"
@@ -144,11 +155,21 @@ fun ChatScreen(
         reloadSessions()
     }
 
+    LaunchedEffect(messages.size, streamingReply.length) {
+        val total = messages.size + (if (isSending) 1 else 0)
+        if (total > 0) {
+            runCatching { listState.animateScrollToItem(total - 1) }
+        }
+    }
+
     fun sendMessage(promptText: String) {
         val clean = promptText.trim()
         val sessionId = activeSessionId ?: return
         if (clean.isEmpty() || isSending) return
         isSending = true
+        streamingReply = ""
+        streamTokenCount = 0
+        streamTps = 0f
         inputText = ""
 
         val userDisplay = if (attachedFileName != null) {
@@ -178,12 +199,11 @@ fun ChatScreen(
             messages = withContext(Dispatchers.IO) { db.chatDao().getMessages(sessionId) }
             sessions = withContext(Dispatchers.IO) { db.chatDao().getSessions() }
 
-            // Strict Honesty: Never pretend AI inference is working if no local model or server is active
             if (!runtimeState.connected || (runtimeState.mode != "local_http" && runtimeState.mode != "native_gguf")) {
                 val honestMsg = if (language == "ta") {
-                    "உள்ளூர் AI மாடல் எதுவும் ஏற்றப்படவில்லை. போலி பதில் உருவாக்கப்படாது.\n\nModels தாவலுக்கு சென்று Qwen2.5-Coder GGUF மாடலை பதிவிறக்கம் செய்து Load அழுத்தவும் (இன்டர்நெட் இல்லாமல் நேரடியாக போனில் இயங்கும்)."
+                    "உள்ளூர் AI மாடல் எதுவும் ஏற்றப்படவில்லை.\n\nModels தாவலுக்கு சென்று GGUF மாடலை Load செய்யவும் அல்லது Ollama/llama-server இணைக்கவும்."
                 } else {
-                    "No local AI model is loaded yet — DEVX AI refuses to fabricate fake responses.\n\nOpen the Models tab to download & load Qwen2.5-Coder GGUF (runs 100% offline directly inside the app), or connect a local server URL."
+                    "No local AI model is loaded.\n\nOpen the Models tab to load a GGUF model or connect a local server."
                 }
                 val botMsg = ChatMessageEntity(
                     id = UUID.randomUUID().toString(),
@@ -198,56 +218,72 @@ fun ChatScreen(
                 return@launch
             }
 
-            // Real Local RAG retrieval from Room SQLite
             val ragHits = if (useLocalRag) {
                 val allEntries = withContext(Dispatchers.IO) { db.knowledgeDao().getAll() }
-                LocalRagEngine.retrieve(clean, allEntries, topK = 3)
+                LocalRagEngine.retrieve(clean, allEntries, topK = 2)
             } else {
                 emptyList()
             }
-            val ragContext = LocalRagEngine.formatPromptContext(ragHits)
+            val ragContext = LocalRagEngine.formatPromptContext(ragHits).take(900)
             val langInstruction = if (language == "ta") {
-                "Respond clearly in Tamil (தமிழ்) while keeping code snippets accurate."
+                "Respond clearly in Tamil (தமிழ்) while keeping code accurate."
             } else {
-                "Respond concisely and accurately in English."
+                "Respond clearly, accurately, and concisely."
             }
 
             val systemPrompt = buildString {
-                append("You are DEVX AI, a local offline Android software engineering assistant. ")
+                append("You are DEVX AI, an offline coding & software engineering assistant. ")
                 append(langInstruction)
                 if (ragContext.isNotBlank()) {
-                    append("\n\n")
-                    append(ragContext)
+                    append("\n\n").append(ragContext)
                 }
                 if (docSnippet.isNotBlank()) {
-                    append("\n\nAttached user document excerpt:\n")
-                    append(docSnippet.take(3500))
+                    append("\n\nAttached document:\n").append(docSnippet.take(1800))
                 }
             }
 
+            // Keep recent history compact so 6GB RAM CPU prompt evaluation starts streaming fast
             val historyTurns = mutableListOf(ChatTurn("system", systemPrompt))
-            messages.takeLast(8).forEach { m ->
-                historyTurns.add(ChatTurn(m.role, m.content))
+            messages.takeLast(6).forEach { m ->
+                historyTurns.add(ChatTurn(m.role, m.content.take(1200)))
             }
 
             val result = if (runtimeState.mode == "native_gguf") {
-                llamaBridge.generate(
+                llamaBridge.generateStream(
                     messages = historyTurns,
                     temperature = settings.temperature,
-                    maxTokens = settings.maxTokens
+                    maxTokens = settings.maxTokens,
+                    onProgress = { partial, count, tps ->
+                        scope.launch(Dispatchers.Main) {
+                            streamingReply = partial
+                            streamTokenCount = count
+                            streamTps = tps
+                        }
+                    }
                 )
             } else {
-                inferenceClient.chatCompletion(
+                inferenceClient.chatCompletionStream(
                     endpointUrl = runtimeState.endpointUrl,
                     modelName = runtimeState.modelName,
                     messages = historyTurns,
                     temperature = settings.temperature,
-                    maxTokens = settings.maxTokens
+                    maxTokens = settings.maxTokens,
+                    onProgress = { partial, count, tps ->
+                        scope.launch(Dispatchers.Main) {
+                            streamingReply = partial
+                            streamTokenCount = count
+                            streamTps = tps
+                        }
+                    }
                 )
             }
 
             val replyContent = result.getOrElse { ex ->
-                "Local inference failed: ${ex.message ?: "Unknown error"}\nCheck the Models tab to reload your GGUF model or server."
+                if (streamingReply.isNotBlank()) {
+                    streamingReply
+                } else {
+                    "Local inference error: ${ex.message ?: "Unknown error"}\n\nOpen Models -> tap 'Test AI' to check your loaded model."
+                }
             }
 
             val assistantMsg = ChatMessageEntity(
@@ -260,8 +296,11 @@ fun ChatScreen(
             )
             withContext(Dispatchers.IO) { db.chatDao().insertMessage(assistantMsg) }
             messages = withContext(Dispatchers.IO) { db.chatDao().getMessages(sessionId) }
-            onAudit("chat_inference", "chat", "Local inference via ${runtimeState.modelName} (RAG=${ragHits.size})", if (result.isSuccess) "ok" else "error")
+            streamingReply = ""
+            streamTokenCount = 0
+            streamTps = 0f
             isSending = false
+            onAudit("chat_inference", "chat", "Local inference via ${runtimeState.modelName}", if (result.isSuccess) "ok" else "error")
         }
     }
 
@@ -403,7 +442,6 @@ fun ChatScreen(
 
         HorizontalDivider(color = DevxColors.Border)
 
-        // Honest Runtime Banner when no local server is connected
         if (!runtimeState.connected) {
             Row(
                 modifier = Modifier
@@ -416,7 +454,7 @@ fun ChatScreen(
                 Icon(Icons.Filled.Warning, contentDescription = null, tint = DevxColors.Warning, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    "No local model connected. Tap here to open Models & connect llama-server / GGUF.",
+                    "No local model connected. Tap here to open Models & load GGUF or Ollama.",
                     color = DevxColors.Warning,
                     fontSize = 11.sp,
                     modifier = Modifier.weight(1f)
@@ -424,56 +462,35 @@ fun ChatScreen(
             }
         }
 
-        // Messages List
+        // Messages + Live Streaming Bubble
         LazyColumn(
+            state = listState,
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f),
             contentPadding = PaddingValues(12.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            if (messages.isEmpty()) {
+            if (messages.isEmpty() && !isSending) {
                 item {
                     Card(colors = devxCardColors(), border = devxCardBorder(), shape = DevxCardShape) {
-                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(
-                                if (language == "ta") "வணக்கம்! DEVX AI உள்ளூர் உதவியாளர்" else "DEVX AI Local Conversational Assistant",
+                                if (language == "ta") "DEVX AI உள்ளூர் உரையாடல்" else "DEVX AI Local Chat",
                                 color = DevxColors.TextPrimary,
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
                             Text(
                                 if (language == "ta") {
-                                    "ஆஃப்லைன் GGUF மாடல், Room SQLite RAG நினைவகம் மற்றும் கோப்பு இணைப்புடன் தமிழ் மற்றும் ஆங்கிலத்தில் உரையாடுங்கள்."
+                                    "ஆஃப்லைன் GGUF மாடல், Room SQLite நினைவகம் மற்றும் கோப்பு இணைப்புடன் தமிழ் / ஆங்கிலத்தில் நேரடி streaming பதில்."
                                 } else {
-                                    "Supports English & Tamil, Room SQLite Local RAG memory, document attachments, and offline GGUF inference via llama-server or Ollama."
+                                    "Real-time token streaming from your loaded offline GGUF model or local Ollama/llama-server. All conversations are saved automatically."
                                 },
                                 color = DevxColors.TextSecondary,
-                                fontSize = 12.sp
+                                fontSize = 12.sp,
+                                lineHeight = 18.sp
                             )
-                            val starters = if (language == "ta") {
-                                listOf(
-                                    "Kotlin Jetpack Compose MVVM கட்டமைப்பை தமிழில் விளக்கு",
-                                    "6GB RAM Android போனுக்கு சிறந்த GGUF மாடல் எது?"
-                                )
-                            } else {
-                                listOf(
-                                    "Explain Jetpack Compose state hoisting with a Kotlin example",
-                                    "How do I optimize Qwen2.5-Coder GGUF for 6GB RAM Android?"
-                                )
-                            }
-                            starters.forEach { s ->
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(DevxColors.BgElevated)
-                                        .clickable { inputText = s }
-                                        .padding(10.dp)
-                                ) {
-                                    Text(s, color = DevxColors.AccentBlueLight, fontSize = 12.sp)
-                                }
-                            }
                         }
                     }
                 }
@@ -520,14 +537,18 @@ fun ChatScreen(
                             )
                             if (msg.ragSources.isNotBlank()) {
                                 Text(
-                                    "RAG Sources: ${msg.ragSources}",
+                                    "RAG: ${msg.ragSources}",
                                     color = DevxColors.TextMuted,
                                     fontSize = 10.sp,
                                     fontFamily = FontFamily.Monospace
                                 )
                             }
                             if (!isUser) {
-                                val extractedHtml = remember(msg.content) { extractPreviewableHtml(msg.content) }
+                                val extractedHtml = remember(msg.content) {
+                                    AiCodeParser.extractFiles(msg.content)
+                                        .firstOrNull { it.path.endsWith(".html", ignoreCase = true) }
+                                        ?.content
+                                }
                                 if (extractedHtml != null) {
                                     Button(
                                         onClick = { onPreviewHtml(extractedHtml) },
@@ -537,7 +558,7 @@ fun ChatScreen(
                                     ) {
                                         Icon(Icons.Filled.Visibility, contentDescription = null, modifier = Modifier.size(15.dp))
                                         Spacer(Modifier.width(6.dp))
-                                        Text("Run Live Preview on Local Server", fontSize = 12.sp)
+                                        Text("Open in Live Preview", fontSize = 12.sp)
                                     }
                                 }
                             }
@@ -545,9 +566,62 @@ fun ChatScreen(
                     }
                 }
             }
+
+            // Live Streaming Response Card (shows IMMEDIATELY so user never sees dead silence!)
+            if (isSending) {
+                item(key = "live-streaming-bubble") {
+                    Card(
+                        colors = devxCardColors(),
+                        border = devxCardBorder(highlight = true),
+                        shape = DevxCardShape,
+                        modifier = Modifier.fillMaxWidth(0.95f)
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(14.dp),
+                                        strokeWidth = 2.dp,
+                                        color = DevxColors.AccentBlueLight
+                                    )
+                                    Spacer(Modifier.width(8.dp))
+                                    Text(
+                                        if (streamTokenCount == 0) {
+                                            "Processing prompt (${runtimeState.modelName.take(18)})..."
+                                        } else {
+                                            "Streaming · $streamTokenCount tok · ${String.format(Locale.US, "%.1f", streamTps)} tok/s"
+                                        },
+                                        color = DevxColors.AccentBlueLight,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium
+                                    )
+                                }
+                            }
+                            if (streamingReply.isNotBlank()) {
+                                Text(
+                                    streamingReply,
+                                    color = DevxColors.TextPrimary,
+                                    fontSize = 13.sp,
+                                    lineHeight = 19.sp
+                                )
+                            } else {
+                                Text(
+                                    "Evaluating tokens on local CPU...",
+                                    color = DevxColors.TextMuted,
+                                    fontSize = 12.sp
+                                )
+                            }
+                        }
+                    }
+                }
+            }
         }
 
-        // Composer Bar
+        // Composer Bar with Send / Stop button
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -595,31 +669,30 @@ fun ChatScreen(
                     colors = devxTextFieldColors(),
                     shape = DevxButtonShape
                 )
-                Button(
-                    onClick = { sendMessage(inputText) },
-                    enabled = inputText.isNotBlank() && !isSending,
-                    colors = ButtonDefaults.buttonColors(containerColor = DevxColors.AccentBlue),
-                    shape = DevxButtonShape,
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp)
-                ) {
-                    Icon(Icons.Filled.Send, contentDescription = "Send", modifier = Modifier.size(18.dp))
+                if (isSending) {
+                    Button(
+                        onClick = {
+                            llamaBridge.stopGeneration()
+                            inferenceClient.stopStream()
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = DevxColors.Danger),
+                        shape = DevxButtonShape,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp)
+                    ) {
+                        Icon(Icons.Filled.Stop, contentDescription = "Stop", modifier = Modifier.size(18.dp))
+                    }
+                } else {
+                    Button(
+                        onClick = { sendMessage(inputText) },
+                        enabled = inputText.isNotBlank(),
+                        colors = ButtonDefaults.buttonColors(containerColor = DevxColors.AccentBlue),
+                        shape = DevxButtonShape,
+                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp)
+                    ) {
+                        Icon(Icons.Filled.Send, contentDescription = "Send", modifier = Modifier.size(18.dp))
+                    }
                 }
             }
         }
     }
-}
-
-private fun extractPreviewableHtml(markdown: String): String? {
-    val fencedRegex = Regex("```(?:html|htm)\\s*([\\s\\S]*?)```", RegexOption.IGNORE_CASE)
-    val fenced = fencedRegex.find(markdown)?.groupValues?.getOrNull(1)?.trim()
-    if (!fenced.isNullOrBlank() && (fenced.contains("<html", ignoreCase = true) || fenced.contains("<body", ignoreCase = true) || fenced.contains("<div", ignoreCase = true))) {
-        return fenced
-    }
-    val lower = markdown.lowercase()
-    val startIdx = lower.indexOf("<!doctype html").takeIf { it >= 0 } ?: lower.indexOf("<html")
-    val endIdx = lower.lastIndexOf("</html>")
-    if (startIdx >= 0 && endIdx > startIdx) {
-        return markdown.substring(startIdx, endIdx + 7).trim()
-    }
-    return null
 }

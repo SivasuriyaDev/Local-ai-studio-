@@ -41,13 +41,16 @@ import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.InsertDriveFile
+import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.OpenInBrowser
 import androidx.compose.material.icons.filled.Psychology
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Save
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material3.AlertDialog
@@ -66,6 +69,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -89,6 +93,7 @@ import com.devx.ai.data.BuildTurnEntity
 import com.devx.ai.data.DevxDatabase
 import com.devx.ai.data.DevxSettings
 import com.devx.ai.engine.ActiveRuntimeState
+import com.devx.ai.engine.AiCodeParser
 import com.devx.ai.engine.ChatTurn
 import com.devx.ai.engine.LlamaBridge
 import com.devx.ai.engine.LocalInferenceClient
@@ -96,11 +101,9 @@ import com.devx.ai.preview.LocalPreviewServer
 import com.devx.ai.workflow.AndroidWorkflowGenerator
 import com.devx.ai.workspace.AgentActivityEvent
 import com.devx.ai.workspace.FileChangeRecord
-import com.devx.ai.workspace.LiveBuildResult
 import com.devx.ai.workspace.WorkspaceManager
 import com.devx.ai.workspace.WorkspaceProject
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.UUID
@@ -120,6 +123,7 @@ fun StudioScreen(
     projects: List<WorkspaceProject>,
     onSelectProject: (String) -> Unit,
     onProjectsChanged: () -> Unit,
+    onOpenModels: () -> Unit,
     onAudit: (action: String, category: String, detail: String, outcome: String) -> Unit
 ) {
     val context = LocalContext.current
@@ -129,10 +133,9 @@ fun StudioScreen(
     var projectDropdownOpen by remember { mutableStateOf(false) }
     var showNewProjectDialog by remember { mutableStateOf(false) }
     var newProjectName by remember { mutableStateOf("") }
-    var newProjectPrompt by remember { mutableStateOf("") }
     var showApkDialog by remember { mutableStateOf(false) }
 
-    // Persistent + Live AI Studio Build Stream state (Saved History + Thought + Live Created/Edited Files)
+    // Real Streaming AI Coding Agent state (zero fake templates)
     var agentPrompt by remember { mutableStateOf("") }
     var isBuilding by remember { mutableStateOf(false) }
     var continueCurrentProject by remember { mutableStateOf(true) }
@@ -140,11 +143,14 @@ fun StudioScreen(
     var expandedThoughtIds by remember { mutableStateOf<Set<String>>(emptySet()) }
     var currentPromptTitle by remember { mutableStateOf("") }
     var liveEvents by remember { mutableStateOf<List<AgentActivityEvent>>(emptyList()) }
-    var lastBuildResult by remember { mutableStateOf<LiveBuildResult?>(null) }
-    var thoughtExpanded by remember { mutableStateOf(true) }
+    var streamingText by remember { mutableStateOf("") }
+    var streamTokens by remember { mutableIntStateOf(0) }
+    var streamTps by remember { mutableFloatStateOf(0f) }
+    var activeBuildError by remember { mutableStateOf<String?>(null) }
+    var lastTextOnlyReply by remember { mutableStateOf<String?>(null) }
     var statusBanner by remember { mutableStateOf<String?>(null) }
 
-    // Local Server Preview state (strictly scoped by /p/<projectId>/<entry>)
+    // Local Preview Server state
     var previewVersion by remember { mutableIntStateOf(1) }
     var previewEntryPath by remember { mutableStateOf<String?>(null) }
     var previewHtml by remember { mutableStateOf("") }
@@ -173,7 +179,17 @@ fun StudioScreen(
     }
 
     fun refreshProjectWorkspace(projId: String) {
-        if (projId.isBlank()) return
+        if (projId.isBlank()) {
+            projectFiles = emptyList()
+            previewEntryPath = null
+            previewHtml = ""
+            previewServerUrl = ""
+            workflowYaml = ""
+            selectedFilePath = null
+            editorContent = ""
+            editorDirty = false
+            return
+        }
         scope.launch {
             val loaded = withContext(Dispatchers.IO) {
                 val dir = workspaceManager.projectDir(projId)
@@ -187,7 +203,7 @@ fun StudioScreen(
                 val nextFile = if (currentPath != null && currentPath in files) {
                     currentPath
                 } else {
-                    files.firstOrNull { it == "preview/index.html" }
+                    files.firstOrNull { it == "index.html" || it == "preview/index.html" }
                         ?: files.firstOrNull { it.endsWith(".kt") }
                         ?: files.firstOrNull()
                 }
@@ -231,114 +247,225 @@ fun StudioScreen(
         }
     }
 
+    fun stopActiveBuild() {
+        if (!isBuilding) return
+        if (runtimeState.mode == "native_gguf") {
+            llamaBridge.stopGeneration()
+        } else if (runtimeState.mode == "local_http") {
+            inferenceClient.stopStream()
+        }
+    }
+
     fun runLiveBuild(promptInput: String, forceNewApp: Boolean = false) {
         val cleanPrompt = promptInput.trim()
         if (cleanPrompt.isEmpty() || isBuilding) return
-        val lower = cleanPrompt.lowercase()
-        val asksForNewApp = forceNewApp ||
-            !continueCurrentProject ||
-            selectedProjectId.isBlank() ||
-            (savedTurns.isEmpty() && selectedProjectId == "devx-starter-app") ||
-            Regex("^(create|build|make|generate)\\s+(a\\s+|an\\s+)?(new\\s+)?.*(app|application|game|calculator|tracker|editor|timer|notes|weather|music)").containsMatchIn(lower)
+
+        val aiReady = runtimeState.connected &&
+            (runtimeState.mode == "native_gguf" || runtimeState.mode == "local_http")
+        if (!aiReady) {
+            activeBuildError = "No AI model loaded yet. Open Models to load a built-in GGUF model or connect your local Ollama/llama-server."
+            statusBanner = "Load an AI model in Models first."
+            return
+        }
+
+        val wantsNewProject = forceNewApp || !continueCurrentProject || selectedProjectId.isBlank()
 
         agentPrompt = ""
         isBuilding = true
+        activeBuildError = null
+        lastTextOnlyReply = null
         currentPromptTitle = cleanPrompt
+        streamingText = ""
+        streamTokens = 0
+        streamTps = 0f
+
+        val startTimeMs = System.currentTimeMillis()
         liveEvents = listOf(
             AgentActivityEvent(
-                kind = "thought",
-                title = if (asksForNewApp) "Thinking about new app \"$cleanPrompt\"..." else "Continuing $selectedProjectId...",
-                detail = if (asksForNewApp) {
-                    "Analyzing app features, UI layout, local preview HTML, and Android APK files."
-                } else {
-                    "Reading existing files in $selectedProjectId/ and planning live edits."
-                },
+                kind = "exec",
+                title = "Prompting ${runtimeState.modelName}",
+                detail = if (wantsNewProject) "Creating new workspace and streaming AI code..." else "Reading $selectedProjectId/ context and streaming edits...",
                 status = "running"
             )
         )
-        lastBuildResult = null
-        thoughtExpanded = true
 
         scope.launch {
-            var llmGeneratedHtml: String? = null
-            var llmModelUsed: String? = null
-
-            // If user connected a local LLM (built-in GGUF or Ollama/Termux), actually synthesize custom UI HTML!
-            if (runtimeState.connected && (runtimeState.mode == "native_gguf" || runtimeState.mode == "local_http")) {
-                liveEvents = liveEvents + AgentActivityEvent(
-                    kind = "exec",
-                    title = "Synthesizing custom UI via ${runtimeState.modelName}",
-                    detail = "Generating interactive single-file HTML/CSS/JS tailored to your prompt...",
-                    status = "running"
-                )
-                val existingHtmlSnippet = if (!asksForNewApp && selectedProjectId.isNotBlank()) {
-                    withContext(Dispatchers.IO) { workspaceManager.findPreviewHtml(selectedProjectId).second.take(2000) }
-                } else ""
-                val userPromptForLlm = if (existingHtmlSnippet.isNotBlank()) {
-                    "Update this existing mobile app HTML according to request: $cleanPrompt\n\nExisting HTML:\n$existingHtmlSnippet"
-                } else {
-                    "Build a complete interactive mobile app for: $cleanPrompt"
-                }
-                val genPrompt = listOf(
-                    ChatTurn(
-                        "system",
-                        "You are an expert mobile UI developer. Output ONLY a single complete, working, clean light-theme mobile HTML5 app starting with <!doctype html> and ending with </html> with inline CSS and JavaScript. No markdown explanations."
-                    ),
-                    ChatTurn("user", userPromptForLlm)
-                )
-                val llmRes = if (runtimeState.mode == "native_gguf") {
-                    llamaBridge.generate(genPrompt, temperature = 0.25f, maxTokens = 900)
-                } else {
-                    inferenceClient.chatCompletion(runtimeState.endpointUrl, runtimeState.modelName, genPrompt, temperature = 0.25f, maxTokens = 900)
-                }
-                val raw = llmRes.getOrNull().orEmpty()
-                val extracted = extractHtmlBlock(raw)
-                if (!extracted.isNullOrBlank()) {
-                    llmGeneratedHtml = extracted
-                    llmModelUsed = runtimeState.modelName
-                }
+            val targetProjectId = if (wantsNewProject) {
+                val slug = workspaceManager.slugFromPrompt(cleanPrompt)
+                withContext(Dispatchers.IO) { workspaceManager.createEmptyProject(slug) }.id
+            } else {
+                selectedProjectId
             }
 
-            liveEvents = emptyList()
-            val result = if (asksForNewApp) {
-                workspaceManager.executeLiveBuild(
-                    prompt = cleanPrompt,
-                    customPreviewHtml = llmGeneratedHtml,
-                    usedLocalLlmModel = llmModelUsed,
-                    onEvent = { ev ->
-                        withContext(Dispatchers.Main) {
-                            liveEvents = liveEvents + ev
+            val existingContext = if (!wantsNewProject) {
+                withContext(Dispatchers.IO) { workspaceManager.buildProjectContextForAi(targetProjectId, maxChars = 1800) }
+            } else ""
+
+            val systemPrompt = buildString {
+                append("You are DEVX AI, an autonomous local software coding agent. ")
+                append("Generate real, complete, working code for the user's request. ")
+                append("Wrap EVERY file you create or edit in exact markers:\n")
+                append("<<<FILE:index.html>>>\n...code...\n<<<END_FILE>>>\n")
+                append("For apps or UI requests, output a complete, interactive, light-theme single-file index.html (with inline CSS and JavaScript inside <style> and <script>). ")
+                append("Do not output placeholders or dummy stubs.")
+            }
+
+            val userMessage = if (existingContext.isNotBlank()) {
+                "Project context:\n$existingContext\n\nUser request: $cleanPrompt\n\nOutput updated files using <<<FILE:path>>> ... <<<END_FILE>>>."
+            } else {
+                "User request: $cleanPrompt\n\nOutput complete runnable files using <<<FILE:path>>> ... <<<END_FILE>>>."
+            }
+
+            val messages = listOf(
+                ChatTurn("system", systemPrompt),
+                ChatTurn("user", userMessage)
+            )
+
+            val genMaxTokens = settings.maxTokens.coerceIn(512, 2048)
+            val genTemp = settings.temperature.coerceIn(0.15f, 0.7f)
+
+            val result = if (runtimeState.mode == "native_gguf") {
+                llamaBridge.generateStream(
+                    messages = messages,
+                    temperature = genTemp,
+                    maxTokens = genMaxTokens,
+                    onProgress = { partial, tok, tps ->
+                        scope.launch(Dispatchers.Main) {
+                            streamingText = partial
+                            streamTokens = tok
+                            streamTps = tps
                         }
-                        delay(110)
                     }
                 )
             } else {
-                workspaceManager.executeLiveEdit(
-                    projectId = selectedProjectId,
-                    prompt = cleanPrompt,
-                    customPreviewHtml = llmGeneratedHtml,
-                    usedLocalLlmModel = llmModelUsed,
-                    onEvent = { ev ->
-                        withContext(Dispatchers.Main) {
-                            liveEvents = liveEvents + ev
+                inferenceClient.chatCompletionStream(
+                    endpointUrl = runtimeState.endpointUrl,
+                    modelName = runtimeState.modelName,
+                    messages = messages,
+                    temperature = genTemp,
+                    maxTokens = genMaxTokens,
+                    onProgress = { partial, tok, tps ->
+                        scope.launch(Dispatchers.Main) {
+                            streamingText = partial
+                            streamTokens = tok
+                            streamTps = tps
                         }
-                        delay(110)
                     }
                 )
             }
 
-            // Persist this build/edit turn into Room SQLite so closing & reopening restores full history!
+            val elapsedSec = ((System.currentTimeMillis() - startTimeMs) / 1000L).toInt().coerceAtLeast(1)
+
+            result.onFailure { err ->
+                val message = err.message ?: "Local AI inference failed."
+                isBuilding = false
+                liveEvents = emptyList()
+                currentPromptTitle = ""
+                streamingText = ""
+                activeBuildError = message
+                statusBanner = "AI Error: $message"
+                onAudit("live_build", "agent", "AI failed on $targetProjectId: $message", "error")
+                return@launch
+            }
+
+            val rawAiOutput = result.getOrDefault("").trim()
+            val extractedFiles = AiCodeParser.extractFiles(rawAiOutput)
+
+            if (extractedFiles.isEmpty()) {
+                val turnEntity = BuildTurnEntity(
+                    id = UUID.randomUUID().toString(),
+                    projectId = targetProjectId,
+                    prompt = cleanPrompt,
+                    thoughtText = rawAiOutput.take(2500),
+                    thoughtSeconds = elapsedSec,
+                    changedFilesSerialized = "",
+                    executionsSerialized = "done|Generated response via ${runtimeState.modelName}|$streamTokens tokens (${"%.1f".format(streamTps)} tok/s) - no code files detected",
+                    summary = "${runtimeState.modelName} responded in text without creating files."
+                )
+                withContext(Dispatchers.IO) {
+                    runCatching { db.buildTurnDao().insert(turnEntity) }
+                }
+                isBuilding = false
+                liveEvents = emptyList()
+                currentPromptTitle = ""
+                streamingText = ""
+                lastTextOnlyReply = rawAiOutput
+                onProjectsChanged()
+                onSelectProject(targetProjectId)
+                loadSavedTurns(targetProjectId)
+                statusBanner = "AI replied with text only (no HTML/code file written)."
+                onAudit("live_build", "agent", "AI text-only response for $targetProjectId", "ok")
+                return@launch
+            }
+
+            liveEvents = listOf(
+                AgentActivityEvent(
+                    kind = "exec",
+                    title = "Generated ${extractedFiles.size} file(s) via ${runtimeState.modelName}",
+                    detail = "$streamTokens tokens · ${"%.1f".format(streamTps)} tok/s · ${elapsedSec}s",
+                    status = "done"
+                )
+            )
+
+            val writeReport = workspaceManager.applyAiGeneratedFiles(
+                projectId = targetProjectId,
+                files = extractedFiles,
+                commitMessage = "AI: $cleanPrompt",
+                onFileWritten = { rec ->
+                    withContext(Dispatchers.Main) {
+                        liveEvents = liveEvents + AgentActivityEvent(
+                            kind = "file",
+                            title = "${if (rec.action == "created") "Created" else "Edited"} ${rec.path}",
+                            detail = "${rec.linesAdded} lines written to disk",
+                            filePath = rec.path,
+                            linesAdded = rec.linesAdded,
+                            status = "done"
+                        )
+                    }
+                }
+            )
+
+            val execLines = buildList {
+                add("done|Streamed ${runtimeState.modelName}|$streamTokens tokens (${"%.1f".format(streamTps)} tok/s)")
+                add("done|Parsed & wrote ${writeReport.changedFiles.size} file(s)|${writeReport.changedFiles.joinToString(", ") { it.path }}")
+                if (writeReport.gitCommitted) {
+                    add("done|Committed changes locally|JGit snapshot saved in ${writeReport.projectId}")
+                }
+                if (writeReport.previewEntry != null) {
+                    add("done|Live Preview updated|Serving ${writeReport.previewEntry} on http://127.0.0.1:4173")
+                }
+            }
+
+            val nonCodeNotes = rawAiOutput
+                .replace(Regex("<<<FILE:[^>]+>>>[\\s\\S]*?<<<END_FILE>>>", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("```[\\s\\S]*?```"), "")
+                .trim()
+                .take(800)
+
+            val thoughtSummary = buildString {
+                append("Model: ${runtimeState.modelName} (${if (runtimeState.mode == "native_gguf") "On-Device GGUF" else runtimeState.endpointUrl})\n")
+                append("Output: $streamTokens tokens in ${elapsedSec}s (${"%.1f".format(streamTps)} tok/s)\n")
+                append("Files written: ${writeReport.changedFiles.joinToString(", ") { "${it.path} (+${it.linesAdded})" }}")
+                if (nonCodeNotes.isNotBlank()) {
+                    append("\n\nAI Notes:\n").append(nonCodeNotes)
+                }
+            }
+
             val entity = BuildTurnEntity(
                 id = UUID.randomUUID().toString(),
-                projectId = result.projectId,
-                prompt = result.prompt,
-                thoughtText = result.thoughtText,
-                thoughtSeconds = result.thoughtSeconds,
-                changedFilesSerialized = result.changedFiles.joinToString("\n") { "${it.action}|${it.linesAdded}|${it.path}" },
-                executionsSerialized = result.events.filter { it.kind == "exec" }
-                    .joinToString("\n") { "${it.status}|${it.title.replace("|", "/")}|${it.detail.replace("|", "/")}" },
-                summary = result.summary
+                projectId = writeReport.projectId,
+                prompt = cleanPrompt,
+                thoughtText = thoughtSummary,
+                thoughtSeconds = elapsedSec,
+                changedFilesSerialized = writeReport.changedFiles.joinToString("\n") { "${it.action}|${it.linesAdded}|${it.path}" },
+                executionsSerialized = execLines.joinToString("\n"),
+                summary = if (writeReport.previewEntry != null) {
+                    "${runtimeState.modelName} wrote ${writeReport.changedFiles.size} file(s). Live Preview ready."
+                } else {
+                    "${runtimeState.modelName} wrote ${writeReport.changedFiles.size} file(s) in ${writeReport.projectId}."
+                }
             )
+
             withContext(Dispatchers.IO) {
                 runCatching { db.buildTurnDao().insert(entity) }
                 if (!localPreviewServer.isRunning()) {
@@ -346,24 +473,17 @@ fun StudioScreen(
                 }
             }
 
-            lastBuildResult = result
             isBuilding = false
             liveEvents = emptyList()
             currentPromptTitle = ""
+            streamingText = ""
             onProjectsChanged()
-            onSelectProject(result.projectId)
-            loadSavedTurns(result.projectId)
+            onSelectProject(writeReport.projectId)
+            loadSavedTurns(writeReport.projectId)
+            refreshProjectWorkspace(writeReport.projectId)
 
-            val nextVer = previewVersion + 1
-            previewVersion = nextVer
-            previewEntryPath = result.previewEntry
-            previewHtml = withContext(Dispatchers.IO) { workspaceManager.readFile(result.projectId, result.previewEntry) }
-            previewServerUrl = if (localPreviewServer.isRunning()) {
-                localPreviewServer.getProjectPreviewUrl(result.projectId, result.previewEntry, nextVer)
-            } else ""
-
-            statusBanner = "${result.summary} (Saved to history)"
-            onAudit("live_build", "agent", "${result.summary} (${result.changedFiles.size} files)", "ok")
+            statusBanner = entity.summary
+            onAudit("live_build", "agent", "${runtimeState.modelName} wrote ${writeReport.changedFiles.size} files to ${writeReport.projectId}", "ok")
         }
     }
 
@@ -403,7 +523,7 @@ fun StudioScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = selectedProjectId.ifBlank { "Select Project" },
+                            text = selectedProjectId.ifBlank { "No Project" },
                             color = DevxColors.TextPrimary,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.Medium,
@@ -418,15 +538,22 @@ fun StudioScreen(
                         onDismissRequest = { projectDropdownOpen = false },
                         containerColor = DevxColors.BgSurface
                     ) {
-                        projects.forEach { p ->
+                        if (projects.isEmpty()) {
                             DropdownMenuItem(
-                                text = { Text(p.id, color = DevxColors.TextPrimary, fontSize = 13.sp) },
-                                onClick = {
-                                    projectDropdownOpen = false
-                                    onSelectProject(p.id)
-                                    refreshProjectWorkspace(p.id)
-                                }
+                                text = { Text("No projects yet", color = DevxColors.TextMuted, fontSize = 12.sp) },
+                                onClick = { projectDropdownOpen = false }
                             )
+                        } else {
+                            projects.forEach { p ->
+                                DropdownMenuItem(
+                                    text = { Text(p.id, color = DevxColors.TextPrimary, fontSize = 13.sp) },
+                                    onClick = {
+                                        projectDropdownOpen = false
+                                        onSelectProject(p.id)
+                                        refreshProjectWorkspace(p.id)
+                                    }
+                                )
+                            }
                         }
                     }
                 }
@@ -437,7 +564,10 @@ fun StudioScreen(
                             .clip(RoundedCornerShape(9.dp))
                             .background(DevxColors.BgSurface)
                             .border(1.dp, DevxColors.Border, RoundedCornerShape(9.dp))
-                            .clickable { showApkDialog = true }
+                            .clickable {
+                                if (selectedProjectId.isNotBlank()) showApkDialog = true
+                                else statusBanner = "Create or select a project first."
+                            }
                             .padding(horizontal = 10.dp, vertical = 6.dp)
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -528,7 +658,6 @@ fun StudioScreen(
         when (activeTab) {
             "preview" -> {
                 Column(modifier = Modifier.fillMaxSize()) {
-                    // Clean 1-line Local Preview Server Bar
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -550,11 +679,11 @@ fun StudioScreen(
                                 modifier = Modifier
                                     .size(7.dp)
                                     .clip(CircleShape)
-                                    .background(if (localPreviewServer.isRunning()) DevxColors.Success else DevxColors.Warning)
+                                    .background(if (localPreviewServer.isRunning() && previewEntryPath != null) DevxColors.Success else DevxColors.TextMuted)
                             )
                             Spacer(Modifier.width(7.dp))
                             Text(
-                                text = previewServerUrl.substringBefore("?v=").ifBlank { "http://127.0.0.1:4173/p/$selectedProjectId/" },
+                                text = previewServerUrl.substringBefore("?v=").ifBlank { "http://127.0.0.1:4173/p/${selectedProjectId.ifBlank { "-" }}/" },
                                 color = DevxColors.TextPrimary,
                                 fontSize = 11.sp,
                                 fontFamily = FontFamily.Monospace,
@@ -617,20 +746,28 @@ fun StudioScreen(
                                 .padding(24.dp),
                             contentAlignment = Alignment.Center
                         ) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                                Text("No preview ready for $selectedProjectId", color = DevxColors.TextPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                            ) {
+                                Text(
+                                    text = "No HTML file generated yet",
+                                    color = DevxColors.TextPrimary,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = "Ask your loaded AI model in Build to generate an app, or write index.html in Code. Preview only renders real generated files.",
+                                    color = DevxColors.TextSecondary,
+                                    fontSize = 12.sp,
+                                    lineHeight = 18.sp
+                                )
                                 Button(
-                                    onClick = {
-                                        scope.launch {
-                                            withContext(Dispatchers.IO) { workspaceManager.ensurePreviewHtml(selectedProjectId) }
-                                            onProjectsChanged()
-                                            refreshProjectWorkspace(selectedProjectId)
-                                        }
-                                    },
+                                    onClick = { onChangeTab("builder") },
                                     colors = ButtonDefaults.buttonColors(containerColor = DevxColors.AccentBlue),
                                     shape = DevxButtonShape
                                 ) {
-                                    Text("Generate Live Preview")
+                                    Text("Go to Build")
                                 }
                             }
                         }
@@ -705,7 +842,13 @@ fun StudioScreen(
                                 }
                             }
                         }
-                        IconButton(onClick = { showNewFileDialog = true }, modifier = Modifier.size(34.dp)) {
+                        IconButton(
+                            onClick = {
+                                if (selectedProjectId.isNotBlank()) showNewFileDialog = true
+                                else statusBanner = "Create a project first using New."
+                            },
+                            modifier = Modifier.size(34.dp)
+                        ) {
                             Icon(Icons.Filled.Add, contentDescription = "New File", tint = DevxColors.AccentBlueLight)
                         }
                     }
@@ -784,12 +927,25 @@ fun StudioScreen(
                             colors = devxTextFieldColors(),
                             shape = DevxCardShape
                         )
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = if (selectedProjectId.isBlank()) "Create a project or ask AI in Build to generate files." else "No files in $selectedProjectId yet. Tap + or build with AI.",
+                                color = DevxColors.TextSecondary,
+                                fontSize = 13.sp
+                            )
+                        }
                     }
                 }
             }
 
             else -> {
-                // Clean Google AI Studio Build Canvas with Saved Multi-Turn History + Live Thought + Created/Edited Files Feed!
+                // Real Autonomous Local AI Coding Agent Canvas
                 Column(modifier = Modifier.fillMaxSize()) {
                     LazyColumn(
                         modifier = Modifier
@@ -798,53 +954,73 @@ fun StudioScreen(
                         contentPadding = PaddingValues(14.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        if (savedTurns.isEmpty() && currentPromptTitle.isBlank() && liveEvents.isEmpty()) {
+                        // Honest AI model connection gate (never fakes responses)
+                        if (!runtimeState.connected) {
+                            item {
+                                Card(colors = devxCardColors(elevated = true), border = devxCardBorder(highlight = true), shape = DevxCardShape) {
+                                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Icon(Icons.Filled.Memory, contentDescription = null, tint = DevxColors.AccentBlueLight, modifier = Modifier.size(18.dp))
+                                            Spacer(Modifier.width(8.dp))
+                                            Text("No Local AI Model Loaded", color = DevxColors.TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                        }
+                                        Text(
+                                            "DEVX AI runs exclusively on your real loaded local model (no fake hardcoded example apps). Load a GGUF model or connect Ollama/llama-server in Models, then run Test AI.",
+                                            color = DevxColors.TextSecondary,
+                                            fontSize = 12.sp,
+                                            lineHeight = 18.sp
+                                        )
+                                        Button(
+                                            onClick = onOpenModels,
+                                            colors = ButtonDefaults.buttonColors(containerColor = DevxColors.AccentBlue),
+                                            shape = DevxButtonShape
+                                        ) {
+                                            Text("Open Models")
+                                        }
+                                    }
+                                }
+                            }
+                        } else if (savedTurns.isEmpty() && currentPromptTitle.isBlank() && liveEvents.isEmpty()) {
                             item {
                                 Column(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .padding(top = 18.dp),
-                                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                                        .padding(top = 12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
                                 ) {
                                     Text(
-                                        "What do you want to build?",
+                                        "Ready with ${runtimeState.modelName}",
                                         color = DevxColors.TextPrimary,
-                                        fontSize = 22.sp,
+                                        fontSize = 18.sp,
                                         fontWeight = FontWeight.SemiBold
                                     )
                                     Text(
-                                        "All build history, chats, and created/edited files are saved automatically so you can continue right where you left off.",
+                                        "Describe any app, component, or code change below. Your loaded AI will stream real code live, write files to disk, save history, and render real HTML in Preview.",
                                         color = DevxColors.TextSecondary,
                                         fontSize = 13.sp,
                                         lineHeight = 19.sp
                                     )
-                                    listOf(
-                                        "Build a scientific calculator app",
-                                        "Create an expense & budget tracker app",
-                                        "Build a video editor timeline app",
-                                        "Create a Pomodoro focus timer app",
-                                        "Build a Tic-Tac-Toe game with AI"
-                                    ).forEach { sample ->
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .clip(DevxCardShape)
-                                                .background(DevxColors.BgSurface)
-                                                .border(1.dp, DevxColors.Border, DevxCardShape)
-                                                .clickable { runLiveBuild(sample, forceNewApp = true) }
-                                                .padding(horizontal = 14.dp, vertical = 11.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.SpaceBetween
-                                        ) {
-                                            Text(sample, color = DevxColors.TextPrimary, fontSize = 13.sp, modifier = Modifier.weight(1f))
-                                            Icon(Icons.Filled.AutoAwesome, contentDescription = null, tint = DevxColors.AccentBlueLight, modifier = Modifier.size(16.dp))
+                                }
+                            }
+                        }
+
+                        // Real Error Card (if inference failed)
+                        if (activeBuildError != null) {
+                            item {
+                                Card(colors = devxCardColors(), border = androidx.compose.foundation.BorderStroke(1.dp, DevxColors.Danger), shape = DevxCardShape) {
+                                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Row(verticalAlignment = Alignment.CenterVertically) {
+                                            Icon(Icons.Filled.ErrorOutline, contentDescription = null, tint = DevxColors.Danger, modifier = Modifier.size(16.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text("AI Build Error", color = DevxColors.Danger, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                                         }
+                                        Text(activeBuildError.orEmpty(), color = DevxColors.TextPrimary, fontSize = 12.sp, lineHeight = 17.sp)
                                     }
                                 }
                             }
                         }
 
-                        // Saved Multi-Turn Build History for the active project (persisted in Room SQLite)
+                        // Saved Multi-Turn Build History for the active project
                         items(savedTurns, key = { it.id }) { turn ->
                             val isThoughtOpen = turn.id in expandedThoughtIds
                             val filesList = remember(turn.changedFilesSerialized) {
@@ -859,9 +1035,9 @@ fun StudioScreen(
                                     if (parts.size >= 3) Triple(parts[0], parts[1], parts[2]) else null
                                 }
                             }
+                            val turnHasHtml = filesList.any { it.path.endsWith(".html", ignoreCase = true) }
 
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                // User Prompt Bubble
                                 Box(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -873,7 +1049,6 @@ fun StudioScreen(
                                     Text(turn.prompt, color = DevxColors.TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                                 }
 
-                                // Expandable Thought Card
                                 if (turn.thoughtText.isNotBlank()) {
                                     Card(colors = devxCardColors(), border = devxCardBorder(), shape = DevxCardShape) {
                                         Column(modifier = Modifier.padding(11.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -889,7 +1064,7 @@ fun StudioScreen(
                                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                                     Icon(Icons.Filled.Psychology, contentDescription = null, tint = DevxColors.AccentBlueLight, modifier = Modifier.size(16.dp))
                                                     Spacer(Modifier.width(6.dp))
-                                                    Text("Thought for ${turn.thoughtSeconds}s", color = DevxColors.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                                    Text("AI Execution Log (${turn.thoughtSeconds}s)", color = DevxColors.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                                                 }
                                                 Icon(
                                                     if (isThoughtOpen) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
@@ -905,12 +1080,11 @@ fun StudioScreen(
                                     }
                                 }
 
-                                // Created & Edited Files List (tap to inspect in Code tab)
                                 if (filesList.isNotEmpty()) {
                                     Card(colors = devxCardColors(), border = devxCardBorder(), shape = DevxCardShape) {
                                         Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                             Text(
-                                                "Files Created & Edited (${filesList.size})",
+                                                "Files Written by AI (${filesList.size})",
                                                 color = DevxColors.TextPrimary,
                                                 fontSize = 11.sp,
                                                 fontWeight = FontWeight.SemiBold
@@ -960,7 +1134,6 @@ fun StudioScreen(
                                     }
                                 }
 
-                                // Executions Summary
                                 if (execList.isNotEmpty()) {
                                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                         execList.forEach { (_, title, detail) ->
@@ -986,24 +1159,25 @@ fun StudioScreen(
                                     }
                                 }
 
-                                // Summary + Open Live Preview
                                 if (turn.summary.isNotBlank()) {
-                                    Card(colors = devxCardColors(elevated = true), border = devxCardBorder(highlight = true), shape = DevxCardShape) {
+                                    Card(colors = devxCardColors(elevated = true), border = devxCardBorder(highlight = turnHasHtml), shape = DevxCardShape) {
                                         Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                             Text(turn.summary, color = DevxColors.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                                            Button(
-                                                onClick = {
-                                                    onSelectProject(turn.projectId)
-                                                    refreshProjectWorkspace(turn.projectId)
-                                                    onChangeTab("preview")
-                                                },
-                                                modifier = Modifier.fillMaxWidth(),
-                                                colors = ButtonDefaults.buttonColors(containerColor = DevxColors.AccentBlue),
-                                                shape = DevxButtonShape
-                                            ) {
-                                                Icon(Icons.Filled.Visibility, contentDescription = null, modifier = Modifier.size(15.dp))
-                                                Spacer(Modifier.width(6.dp))
-                                                Text("Open Live Preview (${turn.projectId})", fontSize = 12.sp)
+                                            if (turnHasHtml) {
+                                                Button(
+                                                    onClick = {
+                                                        onSelectProject(turn.projectId)
+                                                        refreshProjectWorkspace(turn.projectId)
+                                                        onChangeTab("preview")
+                                                    },
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    colors = ButtonDefaults.buttonColors(containerColor = DevxColors.AccentBlue),
+                                                    shape = DevxButtonShape
+                                                ) {
+                                                    Icon(Icons.Filled.Visibility, contentDescription = null, modifier = Modifier.size(15.dp))
+                                                    Spacer(Modifier.width(6.dp))
+                                                    Text("Open Live Preview (${turn.projectId})", fontSize = 12.sp)
+                                                }
                                             }
                                         }
                                     }
@@ -1011,7 +1185,28 @@ fun StudioScreen(
                             }
                         }
 
-                        // Active LIVE Streaming Turn (shows real-time Creating / Editing files as they happen!)
+                        // Text-only AI reply helper (never fabricates fake HTML)
+                        if (lastTextOnlyReply != null && !isBuilding) {
+                            item {
+                                Card(colors = devxCardColors(), border = devxCardBorder(), shape = DevxCardShape) {
+                                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Text("AI replied with text only (no HTML file created)", color = DevxColors.Warning, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                        Text(lastTextOnlyReply.orEmpty().take(1200), color = DevxColors.TextPrimary, fontSize = 12.sp, lineHeight = 18.sp)
+                                        Button(
+                                            onClick = {
+                                                runLiveBuild("Output ONLY a complete single-file index.html wrapped in <<<FILE:index.html>>> and <<<END_FILE>>> for the previous request.")
+                                            },
+                                            colors = ButtonDefaults.buttonColors(containerColor = DevxColors.AccentBlue),
+                                            shape = DevxButtonShape
+                                        ) {
+                                            Text("Ask AI to write index.html", fontSize = 12.sp)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // Active LIVE Token Streaming Turn
                         if (isBuilding || liveEvents.isNotEmpty()) {
                             item {
                                 Box(
@@ -1026,26 +1221,49 @@ fun StudioScreen(
                                 }
                             }
 
-                            val thoughtEvent = liveEvents.firstOrNull { it.kind == "thought" }
-                            if (thoughtEvent != null) {
-                                item {
-                                    Card(colors = devxCardColors(), border = devxCardBorder(highlight = true), shape = DevxCardShape) {
-                                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            item {
+                                Card(colors = devxCardColors(), border = devxCardBorder(highlight = true), shape = DevxCardShape) {
+                                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
                                             Row(verticalAlignment = Alignment.CenterVertically) {
                                                 CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = DevxColors.AccentBlueLight)
                                                 Spacer(Modifier.width(8.dp))
-                                                Text("Thinking & editing files live...", color = DevxColors.TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                                Text(
+                                                    text = if (streamTokens == 0) {
+                                                        "Reading prompt on ${runtimeState.modelName}..."
+                                                    } else {
+                                                        "Streaming · $streamTokens tok · ${"%.1f".format(streamTps)} tok/s"
+                                                    },
+                                                    color = DevxColors.TextPrimary,
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.SemiBold
+                                                )
                                             }
-                                            if (thoughtExpanded && thoughtEvent.detail.isNotBlank()) {
-                                                Text(thoughtEvent.detail, color = DevxColors.TextSecondary, fontSize = 11.sp, lineHeight = 16.sp)
-                                            }
+                                        }
+                                        if (streamingText.isNotBlank()) {
+                                            Text(
+                                                text = streamingText.takeLast(1400),
+                                                color = DevxColors.TextSecondary,
+                                                fontSize = 11.sp,
+                                                fontFamily = FontFamily.Monospace,
+                                                lineHeight = 16.sp,
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .background(DevxColors.BgCanvas)
+                                                    .border(1.dp, DevxColors.Border, RoundedCornerShape(8.dp))
+                                                    .padding(8.dp)
+                                            )
                                         }
                                     }
                                 }
                             }
 
-                            val actionEvents = liveEvents.filter { it.kind != "thought" }
-                            items(actionEvents, key = { it.id }) { ev ->
+                            items(liveEvents, key = { it.id }) { ev ->
                                 val isFile = ev.kind == "file"
                                 Row(
                                     modifier = Modifier
@@ -1090,7 +1308,7 @@ fun StudioScreen(
                         }
                     }
 
-                    // Bottom Google AI Studio Prompt Composer with Continue-Project / New-App Switch
+                    // Bottom Prompt Composer with Stop button
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1106,7 +1324,7 @@ fun StudioScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    text = if (continueCurrentProject) "Continuing: $selectedProjectId" else "Creating new app project",
+                                    text = if (continueCurrentProject) "Continuing: $selectedProjectId" else "Creating new project",
                                     color = DevxColors.AccentBlueLight,
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.Medium,
@@ -1115,7 +1333,7 @@ fun StudioScreen(
                                     modifier = Modifier.weight(1f)
                                 )
                                 Text(
-                                    text = if (continueCurrentProject) "Switch to New App" else "Continue $selectedProjectId",
+                                    text = if (continueCurrentProject) "Switch to New Project" else "Continue $selectedProjectId",
                                     color = DevxColors.TextSecondary,
                                     fontSize = 11.sp,
                                     modifier = Modifier.clickable { continueCurrentProject = !continueCurrentProject }
@@ -1132,12 +1350,15 @@ fun StudioScreen(
                                 onValueChange = { agentPrompt = it },
                                 modifier = Modifier.weight(1f),
                                 maxLines = 4,
+                                enabled = !isBuilding,
                                 placeholder = {
                                     Text(
-                                        if (continueCurrentProject && selectedProjectId.isNotBlank()) {
-                                            "Ask to edit $selectedProjectId or build a new app..."
+                                        if (!runtimeState.connected) {
+                                            "Load a model in Models first..."
+                                        } else if (continueCurrentProject && selectedProjectId.isNotBlank()) {
+                                            "Ask ${runtimeState.modelName.take(18)} to edit $selectedProjectId..."
                                         } else {
-                                            "Describe the app you want to build..."
+                                            "Describe the app you want AI to code..."
                                         },
                                         fontSize = 13.sp
                                     )
@@ -1145,14 +1366,25 @@ fun StudioScreen(
                                 colors = devxTextFieldColors(),
                                 shape = RoundedCornerShape(14.dp)
                             )
-                            Button(
-                                onClick = { runLiveBuild(agentPrompt) },
-                                enabled = agentPrompt.isNotBlank() && !isBuilding,
-                                colors = ButtonDefaults.buttonColors(containerColor = DevxColors.AccentBlue),
-                                shape = RoundedCornerShape(12.dp),
-                                contentPadding = PaddingValues(14.dp)
-                            ) {
-                                Icon(Icons.Filled.ArrowUpward, contentDescription = "Build", modifier = Modifier.size(18.dp))
+                            if (isBuilding) {
+                                Button(
+                                    onClick = { stopActiveBuild() },
+                                    colors = ButtonDefaults.buttonColors(containerColor = DevxColors.Danger),
+                                    shape = RoundedCornerShape(12.dp),
+                                    contentPadding = PaddingValues(14.dp)
+                                ) {
+                                    Icon(Icons.Filled.Stop, contentDescription = "Stop", tint = Color.White, modifier = Modifier.size(18.dp))
+                                }
+                            } else {
+                                Button(
+                                    onClick = { runLiveBuild(agentPrompt) },
+                                    enabled = agentPrompt.isNotBlank() && runtimeState.connected,
+                                    colors = ButtonDefaults.buttonColors(containerColor = DevxColors.AccentBlue),
+                                    shape = RoundedCornerShape(12.dp),
+                                    contentPadding = PaddingValues(14.dp)
+                                ) {
+                                    Icon(Icons.Filled.ArrowUpward, contentDescription = "Build", tint = Color.White, modifier = Modifier.size(18.dp))
+                                }
                             }
                         }
                     }
@@ -1162,7 +1394,7 @@ fun StudioScreen(
     }
 
     // APK Workflow Modal
-    if (showApkDialog) {
+    if (showApkDialog && selectedProjectId.isNotBlank()) {
         val report = remember(workflowYaml) {
             if (workflowYaml.isBlank()) null else AndroidWorkflowGenerator.validate(workflowYaml)
         }
@@ -1228,47 +1460,35 @@ fun StudioScreen(
         )
     }
 
-    // New Project Dialog
+    // New Empty Project Dialog (no fake starter app)
     if (showNewProjectDialog) {
         AlertDialog(
             onDismissRequest = { showNewProjectDialog = false },
             containerColor = DevxColors.BgSurface,
-            title = { Text("New Project", color = DevxColors.TextPrimary) },
+            title = { Text("New Empty Project", color = DevxColors.TextPrimary) },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        value = newProjectName,
-                        onValueChange = { newProjectName = it },
-                        label = { Text("Project Name") },
-                        placeholder = { Text("my-app") },
-                        singleLine = true,
-                        colors = devxTextFieldColors()
-                    )
-                    OutlinedTextField(
-                        value = newProjectPrompt,
-                        onValueChange = { newProjectPrompt = it },
-                        label = { Text("What should it build?") },
-                        placeholder = { Text("Calculator, Expense tracker, Video editor...") },
-                        minLines = 2,
-                        colors = devxTextFieldColors()
-                    )
-                }
+                OutlinedTextField(
+                    value = newProjectName,
+                    onValueChange = { newProjectName = it },
+                    label = { Text("Project Name") },
+                    placeholder = { Text("my-app") },
+                    singleLine = true,
+                    colors = devxTextFieldColors()
+                )
             },
             confirmButton = {
                 Button(
                     onClick = {
-                        val name = newProjectName.ifBlank { "devx-app-${System.currentTimeMillis() % 1000}" }
-                        val desc = newProjectPrompt.ifBlank { name }
+                        val name = newProjectName.ifBlank { "project-${System.currentTimeMillis() % 1000}" }
                         showNewProjectDialog = false
                         newProjectName = ""
-                        newProjectPrompt = ""
                         scope.launch {
-                            withContext(Dispatchers.IO) { workspaceManager.createProjectFromPrompt(name, desc) }
+                            val created = withContext(Dispatchers.IO) { workspaceManager.createEmptyProject(name) }
                             onProjectsChanged()
-                            val clean = name.lowercase().replace(Regex("[^a-z0-9_-]+"), "-").trim('-')
-                            onSelectProject(clean)
-                            refreshProjectWorkspace(clean)
-                            onChangeTab("preview")
+                            onSelectProject(created.id)
+                            continueCurrentProject = true
+                            refreshProjectWorkspace(created.id)
+                            onChangeTab("builder")
                         }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = DevxColors.AccentBlue)
@@ -1281,7 +1501,7 @@ fun StudioScreen(
     }
 
     // New File Dialog
-    if (showNewFileDialog) {
+    if (showNewFileDialog && selectedProjectId.isNotBlank()) {
         AlertDialog(
             onDismissRequest = { showNewFileDialog = false },
             containerColor = DevxColors.BgSurface,
@@ -1291,7 +1511,7 @@ fun StudioScreen(
                     value = newFilePath,
                     onValueChange = { newFilePath = it },
                     label = { Text("File Path") },
-                    placeholder = { Text("preview/app.js") },
+                    placeholder = { Text("index.html") },
                     singleLine = true,
                     colors = devxTextFieldColors()
                 )
@@ -1302,9 +1522,9 @@ fun StudioScreen(
                         val cleanPath = newFilePath.trim().trimStart('/')
                         if (cleanPath.isNotEmpty()) {
                             scope.launch {
-                                withContext(Dispatchers.IO) { workspaceManager.writeFile(selectedProjectId, cleanPath, "// Created by DEVX AI\n") }
+                                withContext(Dispatchers.IO) { workspaceManager.writeFile(selectedProjectId, cleanPath, "") }
                                 selectedFilePath = cleanPath
-                                editorContent = "// Created by DEVX AI\n"
+                                editorContent = ""
                                 editorDirty = false
                                 refreshProjectWorkspace(selectedProjectId)
                                 onProjectsChanged()
@@ -1343,28 +1563,13 @@ fun StudioScreen(
                         }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = DevxColors.Danger)
-                ) { Text("Delete", color = DevxColors.BgCanvas) }
+                ) { Text("Delete", color = Color.White) }
             },
             dismissButton = {
                 TextButton(onClick = { pendingDeleteFile = null }) { Text("Cancel", color = DevxColors.TextSecondary) }
             }
         )
     }
-}
-
-private fun extractHtmlBlock(text: String): String? {
-    val fenced = Regex("```(?:html|htm)\\s*([\\s\\S]*?)```", RegexOption.IGNORE_CASE)
-        .find(text)?.groupValues?.getOrNull(1)?.trim()
-    if (!fenced.isNullOrBlank() && (fenced.contains("<html", ignoreCase = true) || fenced.contains("<body", ignoreCase = true))) {
-        return fenced
-    }
-    val lower = text.lowercase()
-    val startIdx = lower.indexOf("<!doctype html").takeIf { it >= 0 } ?: lower.indexOf("<html")
-    val endIdx = lower.lastIndexOf("</html>")
-    if (startIdx >= 0 && endIdx > startIdx) {
-        return text.substring(startIdx, endIdx + 7).trim()
-    }
-    return null
 }
 
 @SuppressLint("SetJavaScriptEnabled")
@@ -1387,7 +1592,7 @@ private fun LiveLocalServerWebView(
                 settings.allowContentAccess = true
                 settings.builtInZoomControls = false
                 settings.cacheMode = WebSettings.LOAD_NO_CACHE
-                setBackgroundColor(android.graphics.Color.parseColor("#131314"))
+                setBackgroundColor(android.graphics.Color.WHITE)
                 webViewClient = WebViewClient()
                 webChromeClient = object : WebChromeClient() {
                     override fun onConsoleMessage(consoleMessage: ConsoleMessage?): Boolean {

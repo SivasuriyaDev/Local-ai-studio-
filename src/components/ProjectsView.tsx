@@ -10,6 +10,7 @@ import {
   ChevronRight,
   Code2,
   Copy,
+  Cpu,
   Download,
   Eye,
   FileCode2,
@@ -24,16 +25,18 @@ import {
   Search,
   ShieldAlert,
   Smartphone,
-  Sparkles,
+  Square,
   Terminal,
   Trash2,
   Wrench,
   X,
 } from 'lucide-react';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { extractAiGeneratedFiles } from '../lib/aiCodeParser';
 import { apiFetch } from '../lib/api';
 import type { WorkflowValidationReport } from '../lib/androidWorkflow';
-import type { AgentRun, FileNode, FileVersion, ProjectSummary } from '../types';
+import { type ActiveModelState, localLlmEngine } from '../lib/localLlm';
+import type { AgentRun, FileNode, FileVersion, NavSection, ProjectSummary } from '../types';
 
 interface ProjectsViewProps {
   projects: ProjectSummary[];
@@ -42,6 +45,8 @@ interface ProjectsViewProps {
   onRefreshProjects: () => Promise<void>;
   agentRuns: AgentRun[];
   onRefreshAgentRuns: () => Promise<void>;
+  modelState: ActiveModelState;
+  onNavigate: (section: NavSection) => void;
 }
 
 interface OpenTab {
@@ -64,12 +69,6 @@ interface WorkflowResponse {
   validation: WorkflowValidationReport;
 }
 
-const STUDIO_PROMPTS = [
-  'Create a professional video editing application.',
-  'Create an Android expense tracker app with Material 3.',
-  'Create a new branch called feature-ui.',
-];
-
 export function ProjectsView({
   projects,
   selectedProjectId,
@@ -77,6 +76,8 @@ export function ProjectsView({
   onRefreshProjects,
   agentRuns,
   onRefreshAgentRuns,
+  modelState,
+  onNavigate,
 }: ProjectsViewProps) {
   // Top-level Google AI Studio right-canvas tab (Preview first!)
   const [studioTab, setStudioTab] = useState<'preview' | 'code' | 'workflow'>('preview');
@@ -124,7 +125,6 @@ export function ProjectsView({
   // Modals & notifications
   const [showNewProject, setShowNewProject] = useState(false);
   const [newProjectName, setNewProjectName] = useState('');
-  const [newProjectPrompt, setNewProjectPrompt] = useState('');
 
   const [showNewFile, setShowNewFile] = useState(false);
   const [newFilePath, setNewFilePath] = useState('');
@@ -132,11 +132,17 @@ export function ProjectsView({
   const [pendingDeletePath, setPendingDeletePath] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
 
-  // Autonomous Agent Left Column
+  // Real Local LLM Coding Agent state
   const [agentPrompt, setAgentPrompt] = useState('');
-  const [promptMode, setPromptMode] = useState<'auto' | 'edit'>('auto');
+  const [promptMode, setPromptMode] = useState<'edit' | 'new'>('edit');
   const [agentBusy, setAgentBusy] = useState(false);
   const [liveActivityStep, setLiveActivityStep] = useState<string | null>(null);
+  const [streamingText, setStreamingText] = useState('');
+  const [streamTokens, setStreamTokens] = useState(0);
+  const [streamTps, setStreamTps] = useState(0);
+  const [agentError, setAgentError] = useState<string | null>(null);
+  const [textOnlyReply, setTextOnlyReply] = useState<string | null>(null);
+  const abortRef = useRef<AbortController | null>(null);
   const [expandedThoughts, setExpandedThoughts] = useState<Record<string, boolean>>({});
   const [expandedSteps, setExpandedSteps] = useState<Record<string, boolean>>({});
 
@@ -169,24 +175,14 @@ export function ProjectsView({
     }
   }, []);
 
-  const generateProjectPreview = async () => {
-    if (!selectedProjectId) return;
-    setPreviewLoading(true);
-    try {
-      const data = await apiFetch<PreviewResponse>(
-        `/api/projects/${encodeURIComponent(selectedProjectId)}/preview/generate`,
-        { method: 'POST' },
-      );
-      setPreviewData(data);
-      setPreviewNonce((n) => n + 1);
-      await loadTree(selectedProjectId);
-      setStatusMessage(`Live preview server active at ${data.previewUrl}`);
-    } catch (err) {
-      setStatusMessage(err instanceof Error ? err.message : 'Preview generation failed');
-    } finally {
-      setPreviewLoading(false);
+  const collectTreeFilePaths = useCallback((nodes: FileNode[]): string[] => {
+    const out: string[] = [];
+    for (const n of nodes) {
+      if (n.type === 'file') out.push(n.path);
+      else if (n.children) out.push(...collectTreeFilePaths(n.children));
     }
-  };
+    return out;
+  }, []);
 
   const loadWorkflow = useCallback(async (pid: string) => {
     try {
@@ -350,20 +346,17 @@ export function ProjectsView({
 
   const handleCreateProject = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newProjectName.trim() && !newProjectPrompt.trim()) return;
+    if (!newProjectName.trim()) return;
     const res = await apiFetch<{ projectId: string }>('/api/projects', {
       method: 'POST',
-      body: JSON.stringify({ name: newProjectName.trim(), prompt: newProjectPrompt.trim() }),
+      body: JSON.stringify({ name: newProjectName.trim(), empty: true }),
     });
     setShowNewProject(false);
     setNewProjectName('');
-    setNewProjectPrompt('');
     await onRefreshProjects();
     onSelectProject(res.projectId);
-    setStudioTab('preview');
-    setStatusMessage(
-      `Created "${res.projectId}" with live Preview and Android APK GitHub workflow.`,
-    );
+    setPromptMode('edit');
+    setStatusMessage(`Created empty project "${res.projectId}". Ask your loaded AI to build it.`);
   };
 
   const handleSearchWorkspace = async (e: React.FormEvent) => {
@@ -385,42 +378,219 @@ export function ProjectsView({
     setStatusMessage(`Replaced occurrences of "${findTerm}". Save file to persist.`);
   };
 
-  const handleRunAgent = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!agentPrompt.trim() || agentBusy) return;
+  const handleStopAgent = () => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+  };
+
+  const runRealAiBuild = async (rawPrompt: string) => {
+    const cleanPrompt = rawPrompt.trim();
+    if (!cleanPrompt || agentBusy) return;
+
+    if (!modelState.loaded) {
+      setAgentError(
+        'No local AI model is loaded. Open AI Models to download/import a GGUF model or connect your local Ollama/llama-server.',
+      );
+      return;
+    }
+
     setAgentBusy(true);
-    setLiveActivityStep(
-      promptMode === 'edit'
-        ? `Analyzing "${selectedProjectId}" and planning live file edits...`
-        : 'Thinking & analyzing workspace requirements...',
-    );
+    setAgentError(null);
+    setTextOnlyReply(null);
+    setStreamingText('');
+    setStreamTokens(0);
+    setStreamTps(0);
+    setAgentPrompt('');
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const startMs = performance.now();
+
     try {
-      const run = await apiFetch<AgentRun>('/api/agent/plan', {
+      let targetProjectId = selectedProjectId;
+      const isNewProject = promptMode === 'new' || !targetProjectId;
+
+      if (isNewProject) {
+        const slug = cleanPrompt
+          .toLowerCase()
+          .replace(/^(create|build|make|generate|design|write)\s+(?:(an|a|the|me)\s+)?/, '')
+          .replace(/\b(android|app|application|mobile|please|bro)\b/g, ' ')
+          .replace(/[^a-z0-9]+/g, '-')
+          .replace(/^-+|-+$/g, '')
+          .slice(0, 28) || `project-${Date.now() % 10000}`;
+
+        setLiveActivityStep(`Creating empty workspace "${slug}"...`);
+        const created = await apiFetch<{ projectId: string }>('/api/projects', {
+          method: 'POST',
+          body: JSON.stringify({ name: slug, empty: true }),
+        });
+        targetProjectId = created.projectId;
+        await onRefreshProjects();
+        onSelectProject(targetProjectId);
+      }
+
+      let existingFiles: string[] = [];
+      let contextExcerpt = '';
+      if (!isNewProject && targetProjectId) {
+        setLiveActivityStep(`Inspecting files in "${targetProjectId}"...`);
+        const nodes = await apiFetch<FileNode[]>(
+          `/api/projects/${encodeURIComponent(targetProjectId)}/tree`,
+        ).catch(() => [] as FileNode[]);
+        existingFiles = collectTreeFilePaths(nodes);
+        const previewFile = existingFiles.find(
+          (p) => p === 'index.html' || p === 'preview/index.html',
+        );
+        if (previewFile) {
+          const data = await apiFetch<{ content: string }>(
+            `/api/projects/${encodeURIComponent(targetProjectId)}/file?path=${encodeURIComponent(previewFile)}`,
+          ).catch(() => ({ content: '' }));
+          if (data.content) {
+            contextExcerpt = `\nExisting ${previewFile}:\n${data.content.slice(0, 1800)}`;
+          }
+        }
+      }
+
+      setLiveActivityStep(`Streaming real code from ${modelState.modelName}...`);
+      const systemPrompt = [
+        'You are DEVX AI, an autonomous local software coding agent.',
+        'Generate real, complete, working code for the user request.',
+        'Wrap EVERY file you create or edit in exact markers:',
+        '<<<FILE:index.html>>>',
+        '...complete code...',
+        '<<<END_FILE>>>',
+        'For web or mobile UI apps, output a complete, interactive, clean light-theme single-file index.html (inline CSS + JS). Never output placeholders.',
+      ].join('\n');
+
+      const userMsg = contextExcerpt
+        ? `Active project: ${targetProjectId}\nExisting files: ${existingFiles.slice(0, 20).join(', ')}${contextExcerpt}\n\nUser request: ${cleanPrompt}\n\nOutput updated files using <<<FILE:path>>> ... <<<END_FILE>>>.`
+        : `User request: ${cleanPrompt}\n\nOutput complete runnable files using <<<FILE:path>>> ... <<<END_FILE>>>.`;
+
+      let tokCount = 0;
+      const aiText = await localLlmEngine.streamChat(
+        [
+          { role: 'system', content: systemPrompt },
+          { role: 'user', content: userMsg },
+        ],
+        (_delta, full) => {
+          tokCount += 1;
+          const sec = Math.max(0.05, (performance.now() - startMs) / 1000);
+          setStreamingText(full);
+          setStreamTokens(tokCount);
+          setStreamTps(tokCount / sec);
+        },
+        controller.signal,
+      );
+
+      const elapsedSec = Math.max(1, Math.round((performance.now() - startMs) / 1000));
+      const finalTps = tokCount / Math.max(0.1, (performance.now() - startMs) / 1000);
+      const extracted = extractAiGeneratedFiles(aiText);
+
+      if (extracted.length === 0) {
+        setTextOnlyReply(aiText || 'Model returned an empty response.');
+        await apiFetch('/api/agent/runs/record', {
+          method: 'POST',
+          body: JSON.stringify({
+            prompt: cleanPrompt,
+            projectId: targetProjectId,
+            intent: isNewProject ? 'scaffold_project' : 'general_dev',
+            status: 'completed',
+            thoughtSummary: aiText.slice(0, 2500),
+            changedFiles: [],
+            executions: [
+              {
+                title: `Streamed ${modelState.modelName}`,
+                detail: `${tokCount} tokens (${finalTps.toFixed(1)} tok/s) — plain text reply (no files detected)`,
+                status: 'done',
+              },
+            ],
+            finalReport: `${modelState.modelName} replied in plain text without generating code files.`,
+          }),
+        });
+        await onRefreshAgentRuns();
+        setStatusMessage('AI replied with text only (no HTML/code files written).');
+        return;
+      }
+
+      const existingSet = new Set(existingFiles);
+      const changedFiles: Array<{ path: string; action: 'created' | 'edited'; linesAdded: number }> = [];
+
+      for (const item of extracted) {
+        const existed = existingSet.has(item.path);
+        setLiveActivityStep(`${existed ? 'Editing' : 'Creating'} ${item.path}...`);
+        await apiFetch(`/api/projects/${encodeURIComponent(targetProjectId)}/file`, {
+          method: 'PUT',
+          body: JSON.stringify({
+            path: item.path,
+            content: item.content,
+            summary: `AI (${modelState.modelName}): ${cleanPrompt.slice(0, 60)}`,
+          }),
+        });
+        changedFiles.push({
+          path: item.path,
+          action: existed ? 'edited' : 'created',
+          linesAdded: item.content.split('\n').length,
+        });
+      }
+
+      const hasHtml = changedFiles.some((f) => f.path.toLowerCase().endsWith('.html'));
+      const thoughtSummary = `Model: ${modelState.modelName}\nGenerated ${tokCount} tokens in ${elapsedSec}s (${finalTps.toFixed(1)} tok/s).\nFiles written: ${changedFiles.map((f) => `${f.path} (+${f.linesAdded})`).join(', ')}`;
+
+      const savedRun = await apiFetch<AgentRun>('/api/agent/runs/record', {
         method: 'POST',
         body: JSON.stringify({
-          prompt: agentPrompt.trim(),
-          projectId: selectedProjectId,
-          mode: promptMode,
+          prompt: cleanPrompt,
+          projectId: targetProjectId,
+          intent: isNewProject ? 'scaffold_project' : 'general_dev',
+          status: 'completed',
+          thoughtSummary,
+          changedFiles,
+          executions: [
+            {
+              title: `Streamed ${modelState.modelName}`,
+              detail: `${tokCount} tokens in ${elapsedSec}s (${finalTps.toFixed(1)} tok/s)`,
+              status: 'done',
+            },
+            {
+              title: `Wrote ${changedFiles.length} file(s)`,
+              detail: changedFiles.map((f) => f.path).join(', '),
+              status: 'done',
+            },
+          ],
+          finalReport: hasHtml
+            ? `${modelState.modelName} wrote ${changedFiles.length} file(s) in ${targetProjectId}. Live Preview refreshed.`
+            : `${modelState.modelName} wrote ${changedFiles.length} file(s) in ${targetProjectId}.`,
         }),
       });
-      setAgentPrompt('');
-      setExpandedThoughts((prev) => ({ ...prev, [run.id]: true }));
+
+      setExpandedThoughts((prev) => ({ ...prev, [savedRun.id]: true }));
       await onRefreshAgentRuns();
       await onRefreshProjects();
-      if (run.projectId && run.projectId !== selectedProjectId && run.status === 'completed') {
-        onSelectProject(run.projectId);
+      await loadTree(targetProjectId);
+      await loadPreview(targetProjectId);
+      await loadWorkflow(targetProjectId);
+      if (hasHtml) {
         setStudioTab('preview');
       } else {
-        await loadTree(selectedProjectId);
-        await loadPreview(selectedProjectId);
-        await loadWorkflow(selectedProjectId);
+        setStudioTab('code');
       }
+      setStatusMessage(
+        `${modelState.modelName} wrote ${changedFiles.length} file(s) in "${targetProjectId}".`,
+      );
     } catch (err) {
-      setStatusMessage(err instanceof Error ? err.message : 'Agent error');
+      const msg = err instanceof Error ? err.message : 'Local AI inference failed';
+      setAgentError(msg);
+      setStatusMessage(`AI Error: ${msg}`);
     } finally {
+      abortRef.current = null;
       setLiveActivityStep(null);
+      setStreamingText('');
       setAgentBusy(false);
     }
+  };
+
+  const handleRunAgent = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await runRealAiBuild(agentPrompt);
   };
 
   const handleAgentDecision = async (runId: string, approve: boolean) => {
@@ -633,25 +803,47 @@ export function ProjectsView({
               </span>
             </div>
 
-            {projectRuns.length === 0 ? (
-              <div className="space-y-3 pt-1">
-                <p className="text-xs leading-relaxed text-[#9AA0A6]">
-                  Describe a new app or an edit for <strong className="text-[#E3E3E3]">{selectedProjectId}</strong>.
-                  Every turn, thought, created/edited file, and execution is saved automatically so you can continue right where you left off.
-                </p>
-                <div className="space-y-1.5">
-                  {STUDIO_PROMPTS.map((sample) => (
-                    <button
-                      key={sample}
-                      type="button"
-                      onClick={() => setAgentPrompt(sample)}
-                      className="flex w-full items-center gap-2 rounded-xl border border-[#2E3033] bg-[#1E1F20] px-3 py-2.5 text-left text-xs text-[#C4C7C5] transition-colors hover:border-[#3C4043] hover:bg-[#282A2C] hover:text-white"
-                    >
-                      <Sparkles className="h-3.5 w-3.5 shrink-0 text-[#8AB4F8]" />
-                      <span className="truncate">{sample}</span>
-                    </button>
-                  ))}
+            {!modelState.loaded && (
+              <div className="rounded-xl border border-[#3C4043] bg-[#1E1F20] p-3.5 text-xs space-y-2.5">
+                <div className="flex items-center gap-2 font-semibold text-[#E3E3E3]">
+                  <Cpu className="h-4 w-4 text-[#8AB4F8]" />
+                  <span>No Local AI Model Loaded</span>
                 </div>
+                <p className="leading-relaxed text-[#9AA0A6]">
+                  Build Studio runs directly on your loaded local AI model with zero hardcoded example apps or fake previews. Load a GGUF model or connect Ollama/llama-server in AI Models.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('models')}
+                  className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg bg-[#1A73E8] px-3 py-1.5 font-medium text-white hover:bg-[#1B66C9]"
+                >
+                  <Cpu className="h-3.5 w-3.5" />
+                  <span>Open AI Models</span>
+                </button>
+              </div>
+            )}
+
+            {agentError && (
+              <div className="rounded-xl border border-red-500/40 bg-red-500/10 p-3 text-xs text-red-200 space-y-1">
+                <div className="font-semibold text-red-300">AI Build Error</div>
+                <p className="leading-relaxed">{agentError}</p>
+              </div>
+            )}
+
+            {projectRuns.length === 0 ? (
+              <div className="space-y-2 pt-1">
+                <p className="text-xs leading-relaxed text-[#9AA0A6]">
+                  {modelState.loaded ? (
+                    <>
+                      Connected to <strong className="text-[#E3E3E3]">{modelState.modelName}</strong>.
+                      Describe any app or edit for <strong className="text-[#E3E3E3]">{selectedProjectId || 'a new project'}</strong> — real generated files, history, and Live Preview are saved automatically.
+                    </>
+                  ) : (
+                    <>
+                      No build turns saved for <strong className="text-[#E3E3E3]">{selectedProjectId || 'this workspace'}</strong> yet.
+                    </>
+                  )}
+                </p>
               </div>
             ) : (
               <div className="space-y-4">
@@ -895,30 +1087,71 @@ export function ProjectsView({
               </div>
             )}
 
-            {/* Live Activity Progress Card while agent is writing/editing files */}
-            {agentBusy && liveActivityStep && (
-              <div className="rounded-xl border border-[#3C4043] bg-[#1E1F20] p-3 text-xs">
-                <div className="flex items-center gap-2 font-medium text-[#8AB4F8]">
-                  <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-                  <span>Live Workspace Activity</span>
+            {textOnlyReply && !agentBusy && (
+              <div className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs space-y-2">
+                <p className="font-semibold text-amber-200">
+                  AI replied with text only (no HTML file written)
+                </p>
+                <p className="whitespace-pre-wrap leading-relaxed text-[#E3E3E3]">
+                  {textOnlyReply.slice(0, 1200)}
+                </p>
+                <button
+                  type="button"
+                  onClick={() =>
+                    runRealAiBuild(
+                      'Output ONLY a complete single-file index.html wrapped in <<<FILE:index.html>>> and <<<END_FILE>>> for the previous request.',
+                    )
+                  }
+                  className="inline-flex min-h-[32px] items-center gap-1.5 rounded-lg bg-[#1A73E8] px-3 py-1 font-medium text-white hover:bg-[#1B66C9]"
+                >
+                  <span>Ask AI to write index.html</span>
+                </button>
+              </div>
+            )}
+
+            {/* Live Token Streaming Card while local LLM is generating */}
+            {agentBusy && (
+              <div className="rounded-xl border border-[#3C4043] bg-[#1E1F20] p-3 text-xs space-y-2">
+                <div className="flex items-center justify-between gap-2 font-medium text-[#8AB4F8]">
+                  <span className="flex items-center gap-2">
+                    <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                    <span>
+                      {streamTokens > 0
+                        ? `Streaming · ${streamTokens} tok · ${streamTps.toFixed(1)} tok/s`
+                        : 'Processing prompt...'}
+                    </span>
+                  </span>
                 </div>
-                <p className="mt-1 text-[11.5px] text-[#9AA0A6]">{liveActivityStep}</p>
+                {liveActivityStep && (
+                  <p className="text-[11px] text-[#9AA0A6]">{liveActivityStep}</p>
+                )}
+                {streamingText && (
+                  <pre className="max-h-48 overflow-auto rounded-lg border border-[#2E3033] bg-[#131314] p-2 font-mono text-[10.5px] leading-relaxed text-[#C4C7C5] whitespace-pre-wrap">
+                    {streamingText.slice(-1400)}
+                  </pre>
+                )}
               </div>
             )}
           </div>
 
-          {/* Bottom Google AI Studio Prompt Composer */}
+          {/* Bottom Real AI Prompt Composer */}
           <form onSubmit={handleRunAgent} className="border-t border-[#2E3033] bg-[#18191B] p-3">
             <div className="mb-2 flex items-center justify-between gap-2 text-[11px]">
               <span className="truncate text-[#9AA0A6]">
-                Continuing: <strong className="font-mono text-[#E3E3E3]">{selectedProjectId}</strong>
+                {promptMode === 'new' ? (
+                  <strong className="text-[#8AB4F8]">Creating new project</strong>
+                ) : (
+                  <>
+                    Continuing: <strong className="font-mono text-[#E3E3E3]">{selectedProjectId || 'none'}</strong>
+                  </>
+                )}
               </span>
               <button
                 type="button"
-                onClick={() => setPromptMode((m) => (m === 'edit' ? 'auto' : 'edit'))}
+                onClick={() => setPromptMode((m) => (m === 'edit' ? 'new' : 'edit'))}
                 className="shrink-0 rounded-md border border-[#3C4043] bg-[#1E1F20] px-2 py-0.5 font-medium text-[#8AB4F8] hover:bg-[#282A2C]"
               >
-                {promptMode === 'edit' ? 'Mode: Edit Current' : 'Mode: Auto (Edit / New)'}
+                {promptMode === 'edit' ? 'Mode: Edit Current' : 'Mode: New Project'}
               </button>
             </div>
             <div className="rounded-2xl border border-[#3C4043] bg-[#1E1F20] p-2.5 transition-colors focus-within:border-[#8AB4F8]">
@@ -926,37 +1159,50 @@ export function ProjectsView({
                 rows={2}
                 value={agentPrompt}
                 onChange={(e) => setAgentPrompt(e.target.value)}
+                disabled={agentBusy}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && !e.shiftKey) {
                     e.preventDefault();
-                    if (agentPrompt.trim() && !agentBusy) {
+                    if (agentPrompt.trim() && !agentBusy && modelState.loaded) {
                       e.currentTarget.form?.requestSubmit();
                     }
                   }
                 }}
-                placeholder={`Continue editing ${selectedProjectId} (e.g. "Add search filter bar") or create a new app...`}
+                placeholder={
+                  modelState.loaded
+                    ? promptMode === 'edit' && selectedProjectId
+                      ? `Ask ${modelState.modelName} to edit ${selectedProjectId}...`
+                      : `Describe the app you want ${modelState.modelName} to code...`
+                    : 'Load a GGUF model or local server in AI Models first...'
+                }
                 aria-label="Autonomous app builder prompt"
-                className="w-full resize-none bg-transparent text-xs leading-relaxed text-[#E3E3E3] placeholder-[#757B82] focus:outline-none"
+                className="w-full resize-none bg-transparent text-xs leading-relaxed text-[#E3E3E3] placeholder-[#757B82] focus:outline-none disabled:opacity-60"
               />
               <div className="mt-1.5 flex items-center justify-between gap-2">
-                <button
-                  type="button"
-                  onClick={() =>
-                    setAgentPrompt('Add a live search filter bar to this project')
-                  }
-                  className="truncate text-left text-[11px] text-[#9AA0A6] hover:text-[#8AB4F8]"
-                >
-                  Try: Add search filter
-                </button>
-                <button
-                  type="submit"
-                  disabled={agentBusy || !agentPrompt.trim()}
-                  aria-label="Build with Autonomous Agent"
-                  className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full bg-[#1A73E8] px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-[#1B66C9] disabled:opacity-40 whitespace-nowrap shrink-0"
-                >
-                  <ArrowUp className="h-3.5 w-3.5" />
-                  <span>{agentBusy ? 'Working...' : 'Run'}</span>
-                </button>
+                <span className="truncate font-mono text-[10.5px] text-[#757B82]">
+                  {modelState.loaded ? modelState.modelName : 'No AI model loaded'}
+                </span>
+                {agentBusy ? (
+                  <button
+                    type="button"
+                    onClick={handleStopAgent}
+                    aria-label="Stop AI generation"
+                    className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full bg-red-600 px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-red-500 whitespace-nowrap shrink-0"
+                  >
+                    <Square className="h-3 w-3 fill-current" />
+                    <span>Stop</span>
+                  </button>
+                ) : (
+                  <button
+                    type="submit"
+                    disabled={!agentPrompt.trim() || !modelState.loaded}
+                    aria-label="Build with Local AI"
+                    className="inline-flex min-h-[34px] items-center gap-1.5 rounded-full bg-[#1A73E8] px-3.5 py-1.5 text-xs font-medium text-white transition-colors hover:bg-[#1B66C9] disabled:opacity-40 whitespace-nowrap shrink-0"
+                  >
+                    <ArrowUp className="h-3.5 w-3.5" />
+                    <span>Build</span>
+                  </button>
+                )}
               </div>
             </div>
           </form>
@@ -1220,21 +1466,22 @@ export function ProjectsView({
                   <div className="max-w-md space-y-3 rounded-2xl border border-[#2E3033] bg-[#18191B] p-6 text-center">
                     <Eye className="mx-auto h-7 w-7 text-[#757B82]" />
                     <h3 className="text-sm font-semibold text-[#E3E3E3]">
-                      No HTML preview entry found in {selectedProjectId}
+                      No HTML file generated in {selectedProjectId || 'workspace'} yet
                     </h3>
                     <p className="text-xs leading-relaxed text-[#9AA0A6]">
-                      Generate a live <code className="text-[#8AB4F8]">preview/index.html</code> now
-                      and serve it immediately on the local preview server.
+                      Preview only renders real files generated by your loaded local AI or written manually in Code (no placeholder cards).
                     </p>
                     <div className="flex flex-wrap items-center justify-center gap-2">
-                      <button
-                        type="button"
-                        onClick={generateProjectPreview}
-                        className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#1A73E8] px-4 py-2 text-xs font-medium text-white hover:bg-[#1B66C9]"
-                      >
-                        <Sparkles className="h-3.5 w-3.5" />
-                        <span>Generate Live Preview</span>
-                      </button>
+                      {!modelState.loaded && (
+                        <button
+                          type="button"
+                          onClick={() => onNavigate('models')}
+                          className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#1A73E8] px-4 py-2 text-xs font-medium text-white hover:bg-[#1B66C9]"
+                        >
+                          <Cpu className="h-3.5 w-3.5" />
+                          <span>Open AI Models</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => setStudioTab('code')}
@@ -1627,7 +1874,7 @@ export function ProjectsView({
             onSubmit={handleCreateProject}
             className="w-full max-w-md space-y-4 rounded-2xl border border-[#3C4043] bg-[#1E1F20] p-5"
           >
-            <h3 className="text-base font-semibold text-[#E3E3E3]">Create New Studio Project</h3>
+            <h3 className="text-base font-semibold text-[#E3E3E3]">Create Empty Studio Project</h3>
             <div className="space-y-1.5">
               <label htmlFor="new-proj-name" className="block text-xs text-[#C4C7C5]">
                 Project Name
@@ -1635,25 +1882,16 @@ export function ProjectsView({
               <input
                 id="new-proj-name"
                 type="text"
+                required
                 value={newProjectName}
                 onChange={(e) => setNewProjectName(e.target.value)}
-                placeholder="e.g. velosave-android"
+                placeholder="e.g. my-local-app"
                 className="w-full rounded-lg border border-[#3C4043] bg-[#131314] px-3 py-2 text-sm text-white focus:border-[#8AB4F8] focus:outline-none"
               />
             </div>
-            <div className="space-y-1.5">
-              <label htmlFor="new-proj-prompt" className="block text-xs text-[#C4C7C5]">
-                Target & Description (Android projects automatically include Preview + APK Workflow)
-              </label>
-              <textarea
-                id="new-proj-prompt"
-                rows={3}
-                value={newProjectPrompt}
-                onChange={(e) => setNewProjectPrompt(e.target.value)}
-                placeholder="e.g. Android Jetpack Compose app with offline storage and dark UI"
-                className="w-full rounded-lg border border-[#3C4043] bg-[#131314] px-3 py-2 text-sm text-white focus:border-[#8AB4F8] focus:outline-none"
-              />
-            </div>
+            <p className="text-xs text-[#9AA0A6]">
+              Creates a clean Git-initialized workspace with zero fake templates. Use your loaded AI in Build Studio or Code to generate files.
+            </p>
             <div className="flex justify-end gap-2">
               <button
                 type="button"
@@ -1666,7 +1904,7 @@ export function ProjectsView({
                 type="submit"
                 className="rounded-lg bg-[#1A73E8] px-4 py-2 text-xs font-medium text-white hover:bg-[#1B66C9]"
               >
-                Create & Preview
+                Create Project
               </button>
             </div>
           </form>

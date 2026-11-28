@@ -4,6 +4,7 @@ import {
   Download,
   HardDriveUpload,
   Link2,
+  Play,
   PowerOff,
   ShieldAlert,
   Sliders,
@@ -29,6 +30,8 @@ export function ModelsView({ modelState, offlineMode }: ModelsViewProps) {
   const [endpointInput, setEndpointInput] = useState(config.localEndpointUrl || 'http://127.0.0.1:8080');
   const [pendingDownload, setPendingDownload] = useState<GgufModelCatalogItem | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
+  const [testingAi, setTestingAi] = useState(false);
+  const [testOutput, setTestOutput] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   const handleUpdateConfig = (patch: Partial<LocalModelConfig>) => {
@@ -84,6 +87,37 @@ export function ModelsView({ modelState, offlineMode }: ModelsViewProps) {
     }
   };
 
+  const handleTestAi = async () => {
+    if (!modelState.loaded || testingAi) return;
+    setTestingAi(true);
+    setTestOutput('Sending test prompt to local model...');
+    const startMs = performance.now();
+    let tokCount = 0;
+    try {
+      const reply = await localLlmEngine.streamChat(
+        [
+          { role: 'system', content: 'You are DEVX AI. Reply concisely.' },
+          { role: 'user', content: 'Reply with: DEVX AI local engine is working!' },
+        ],
+        (_delta, full) => {
+          tokCount += 1;
+          const sec = Math.max(0.05, (performance.now() - startMs) / 1000);
+          setTestOutput(`Streaming (${tokCount} tok · ${(tokCount / sec).toFixed(1)} tok/s): ${full}`);
+        },
+      );
+      const sec = Math.max(0.05, (performance.now() - startMs) / 1000);
+      setTestOutput(
+        reply.trim()
+          ? `OK (${tokCount} tok · ${(tokCount / sec).toFixed(1)} tok/s): ${reply.trim()}`
+          : 'Model returned an empty response. Try lowering context length or reconnecting.',
+      );
+    } catch (err) {
+      setTestOutput(`Error: ${err instanceof Error ? err.message : 'Inference failed'}`);
+    } finally {
+      setTestingAi(false);
+    }
+  };
+
   return (
     <div className="mx-auto max-w-6xl space-y-6 p-4 pb-24 sm:p-6 lg:p-8 lg:pb-10">
       {/* Active Local Runtime Card */}
@@ -111,17 +145,37 @@ export function ModelsView({ modelState, offlineMode }: ModelsViewProps) {
               </button>
             )}
             {modelState.loaded && (
-              <button
-                type="button"
-                onClick={() => localLlmEngine.unload()}
-                className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-[#3C4043] bg-[#131314] px-3.5 py-2 text-xs font-medium text-slate-200 hover:border-slate-600"
-              >
-                <PowerOff className="h-3.5 w-3.5" />
-                <span>Unload Model & Free RAM</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  disabled={testingAi}
+                  onClick={handleTestAi}
+                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg bg-[#1A73E8] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#1B66C9] disabled:opacity-50"
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  <span>{testingAi ? 'Testing...' : 'Test AI'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setTestOutput(null);
+                    localLlmEngine.unload();
+                  }}
+                  className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-[#3C4043] bg-[#131314] px-3.5 py-2 text-xs font-medium text-slate-200 hover:border-slate-600"
+                >
+                  <PowerOff className="h-3.5 w-3.5" />
+                  <span>Unload Model & Free RAM</span>
+                </button>
+              </>
             )}
           </div>
         </div>
+
+        {testOutput && (
+          <div className="mt-3 rounded-lg border border-[#3C4043] bg-[#131314] px-3.5 py-2.5 font-mono text-xs text-slate-200">
+            {testOutput}
+          </div>
+        )}
 
         {modelState.loading && (
           <div className="mt-4 space-y-1.5">

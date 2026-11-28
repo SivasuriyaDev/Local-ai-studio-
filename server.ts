@@ -353,9 +353,10 @@ app.get('/api/projects', async (_req, res) => {
 app.post('/api/projects', async (req, res) => {
   try {
     const rawName = String(req.body?.name ?? '').trim();
+    const emptyOnly = Boolean(req.body?.empty);
     const prompt = String(req.body?.prompt ?? rawName).trim();
-    const scaffold = buildProjectScaffoldFromPrompt(prompt || rawName || 'web-app');
-    const projectId = (rawName || scaffold.projectName)
+    const scaffold = emptyOnly ? null : buildProjectScaffoldFromPrompt(prompt || rawName || 'web-app');
+    const projectId = (rawName || scaffold?.projectName || `project-${Date.now() % 10000}`)
       .toLowerCase()
       .replace(/[^a-z0-9._-]+/g, '-')
       .replace(/^-+|-+$/g, '')
@@ -373,21 +374,27 @@ app.post('/api/projects', async (req, res) => {
     }
 
     fs.mkdirSync(dir, { recursive: true });
-    for (const f of scaffold.files) {
-      const target = resolveSafePath(dir, f.path);
-      fs.mkdirSync(path.dirname(target), { recursive: true });
-      fs.writeFileSync(target, f.content, 'utf8');
-      recordFileVersion(projectId, f.path, f.content, 'Initial scaffold');
+    const createdPaths: string[] = [];
+    if (scaffold) {
+      for (const f of scaffold.files) {
+        const target = resolveSafePath(dir, f.path);
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, f.content, 'utf8');
+        recordFileVersion(projectId, f.path, f.content, 'Initial scaffold');
+        createdPaths.push(f.path);
+      }
     }
 
     await runGit(dir, ['init', '-b', 'main']);
     await runGit(dir, ['config', 'user.name', 'DEVX AI Developer']);
     await runGit(dir, ['config', 'user.email', 'dev@devx.local']);
-    await runGit(dir, ['add', '.']);
-    await runGit(dir, ['commit', '-m', `chore: scaffold ${projectId} via DEVX AI`]);
+    if (createdPaths.length > 0) {
+      await runGit(dir, ['add', '.']);
+      await runGit(dir, ['commit', '-m', `chore: initialize ${projectId} via DEVX AI`]);
+    }
 
-    logAudit('Create project', 'filesystem', `Scaffolded ${projectId} (${scaffold.files.length} files)`, 'completed');
-    res.status(201).json({ projectId, filesCreated: scaffold.files.map((f) => f.path) });
+    logAudit('Create project', 'filesystem', `Created ${projectId} (${createdPaths.length} files)`, 'completed');
+    res.status(201).json({ projectId, filesCreated: createdPaths });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to create project' });
   }
@@ -1503,6 +1510,91 @@ app.post('/api/terminal/exec', async (req, res) => {
 
 app.get('/api/agent/runs', (_req, res) => {
   res.json(listAgentRuns(100));
+});
+
+app.post('/api/agent/runs/record', async (req, res) => {
+  try {
+    const prompt = String(req.body?.prompt ?? '').trim();
+    const projectId = String(req.body?.projectId ?? '').trim();
+    if (!prompt || !projectId || !isValidProjectId(projectId)) {
+      res.status(400).json({ error: 'Missing valid prompt or projectId.' });
+      return;
+    }
+    const dir = getProjectDir(projectId);
+    const changedFiles = Array.isArray(req.body?.changedFiles) ? req.body.changedFiles : [];
+    const executions = Array.isArray(req.body?.executions) ? req.body.executions : [];
+    const thoughtSummary = typeof req.body?.thoughtSummary === 'string' ? req.body.thoughtSummary : null;
+    const finalReport = typeof req.body?.finalReport === 'string' ? req.body.finalReport : null;
+    const intent = req.body?.intent === 'scaffold_project' ? 'scaffold_project' : 'general_dev';
+    const status = req.body?.status === 'failed' ? 'failed' : 'completed';
+
+    let gitCommitted = false;
+    if (changedFiles.length > 0 && fs.existsSync(dir)) {
+      try {
+        if (!fs.existsSync(path.join(dir, '.git'))) {
+          await runGit(dir, ['init', '-b', 'main']);
+          await runGit(dir, ['config', 'user.name', 'DEVX AI Developer']);
+          await runGit(dir, ['config', 'user.email', 'dev@devx.local']);
+        }
+        await runGit(dir, ['add', '.']);
+        const commitMsg = `ai: ${prompt.replace(/[\r\n]+/g, ' ').slice(0, 68)}`;
+        const commitRes = await runGit(dir, ['commit', '-m', commitMsg]);
+        gitCommitted = commitRes.exitCode === 0;
+      } catch {
+        gitCommitted = false;
+      }
+    }
+
+    const finalExecutions = gitCommitted
+      ? [
+          ...executions,
+          {
+            title: 'Committed AI changes locally',
+            detail: `Git snapshot saved in ${projectId}`,
+            status: 'done' as const,
+          },
+        ]
+      : executions;
+
+    const run: AgentRun = {
+      id: `run-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      prompt,
+      projectId,
+      intent,
+      status,
+      steps: [
+        {
+          index: 1,
+          phase: 'Execute',
+          role: 'Developer Agent',
+          title: 'Local LLM code generation',
+          detail: 'Streamed output directly from the loaded local AI model.',
+          status: status === 'failed' ? 'failed' : 'completed',
+          output: thoughtSummary ?? undefined,
+        },
+        {
+          index: 2,
+          phase: 'Report',
+          role: 'Developer Agent',
+          title: `Applied ${changedFiles.length} file(s) to ${projectId}`,
+          detail: 'Parsed AI-generated files and persisted them to local disk.',
+          status: status === 'failed' ? 'failed' : 'completed',
+          output: finalReport ?? undefined,
+        },
+      ],
+      finalReport,
+      thoughtSummary,
+      changedFiles,
+      executions: finalExecutions,
+      createdAt: new Date().toISOString(),
+    };
+
+    saveAgentRun(run);
+    logAudit('AI build run', 'model', `${projectId}: ${changedFiles.length} file(s) written by local LLM`, status === 'failed' ? 'error' : 'completed');
+    res.status(201).json(run);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to record agent run' });
+  }
 });
 
 function escapeHtmlInline(text: string): string {

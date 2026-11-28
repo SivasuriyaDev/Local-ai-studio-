@@ -90,6 +90,8 @@ fun ModelsScreen(
     var ggufReport by remember { mutableStateOf<Triple<String, Uri, GgufHeaderResult>?>(null) }
     var statusMsg by remember { mutableStateOf<String?>(null) }
     var isLoadingModel by remember { mutableStateOf(false) }
+    var isTestingModel by remember { mutableStateOf(false) }
+    var testOutput by remember { mutableStateOf<String?>(null) }
     var showServerSection by remember { mutableStateOf(false) }
     var showAdvanced by remember { mutableStateOf(false) }
 
@@ -113,11 +115,13 @@ fun ModelsScreen(
     fun loadNativeFile(file: File) {
         scope.launch {
             isLoadingModel = true
+            testOutput = null
             statusMsg = "Loading ${file.name}..."
             val res = llamaBridge.loadModel(file, settings.contextLength, settings.threads)
             isLoadingModel = false
             ramSnapshot = llamaBridge.getMemorySnapshotMb()
             res.onSuccess { modelName ->
+                onUpdateSettings(settings.copy(lastGgufPath = file.absolutePath))
                 onUpdateRuntime(
                     ActiveRuntimeState(
                         connected = true,
@@ -128,11 +132,51 @@ fun ModelsScreen(
                         statusMessage = "Running offline on-device"
                     )
                 )
-                statusMsg = "Ready: $modelName"
+                statusMsg = "Loaded $modelName — tap 'Test AI' to verify live response."
                 onAudit("native_gguf_load", "models", "Loaded $modelName", "ok")
             }.onFailure { ex ->
                 statusMsg = ex.message ?: "Failed to load model"
                 onAudit("native_gguf_load", "models", "Load failed: ${ex.message}", "error")
+            }
+        }
+    }
+
+    fun runQuickAiTest() {
+        if (!runtimeState.connected || isTestingModel) return
+        scope.launch {
+            isTestingModel = true
+            testOutput = "Testing model response..."
+            var lastSpeed = 0f
+            val res = if (runtimeState.mode == "native_gguf") {
+                llamaBridge.quickSelfTest { partial, tok, tps ->
+                    lastSpeed = tps
+                    scope.launch(Dispatchers.Main) {
+                        testOutput = "$partial\n($tok tokens · ${String.format(Locale.US, "%.1f", tps)} tok/s)"
+                    }
+                }
+            } else {
+                inferenceClient.chatCompletionStream(
+                    endpointUrl = runtimeState.endpointUrl,
+                    modelName = runtimeState.modelName,
+                    messages = listOf(
+                        com.devx.ai.engine.ChatTurn("system", "Reply concisely."),
+                        com.devx.ai.engine.ChatTurn("user", "Reply with: DEVX AI local server is working!")
+                    ),
+                    temperature = 0.2f,
+                    maxTokens = 48,
+                    onProgress = { partial, tok, tps ->
+                        lastSpeed = tps
+                        scope.launch(Dispatchers.Main) {
+                            testOutput = "$partial\n($tok tokens · ${String.format(Locale.US, "%.1f", tps)} tok/s)"
+                        }
+                    }
+                )
+            }
+            isTestingModel = false
+            res.onSuccess { reply ->
+                testOutput = "OK (${String.format(Locale.US, "%.1f", lastSpeed)} tok/s): $reply"
+            }.onFailure { ex ->
+                testOutput = "FAILED: ${ex.message ?: "Unknown inference error"}"
             }
         }
     }
@@ -199,7 +243,7 @@ fun ModelsScreen(
         contentPadding = PaddingValues(14.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Simple Active AI Status Card
+        // Active AI Status + Live Test AI Card
         item {
             Card(
                 colors = devxCardColors(),
@@ -230,19 +274,36 @@ fun ModelsScreen(
                             )
                         }
                         if (runtimeState.connected) {
-                            TextButton(onClick = {
-                                scope.launch {
-                                    llamaBridge.unloadModel()
-                                    onUpdateRuntime(ActiveRuntimeState())
-                                    ramSnapshot = llamaBridge.getMemorySnapshotMb()
-                                    statusMsg = "Model unloaded"
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                TextButton(
+                                    onClick = { runQuickAiTest() },
+                                    enabled = !isTestingModel
+                                ) {
+                                    Text(if (isTestingModel) "Testing..." else "Test AI", color = DevxColors.AccentBlueLight, fontSize = 12.sp)
                                 }
-                            }) { Text("Unload", color = DevxColors.Danger, fontSize = 12.sp) }
+                                TextButton(onClick = {
+                                    scope.launch {
+                                        llamaBridge.unloadModel()
+                                        onUpdateRuntime(ActiveRuntimeState())
+                                        ramSnapshot = llamaBridge.getMemorySnapshotMb()
+                                        testOutput = null
+                                        statusMsg = "Model unloaded"
+                                    }
+                                }) { Text("Unload", color = DevxColors.Danger, fontSize = 12.sp) }
+                            }
                         }
                     }
 
                     if (statusMsg != null) {
                         Text(statusMsg.orEmpty(), color = DevxColors.AccentBlueLight, fontSize = 12.sp)
+                    }
+                    if (testOutput != null) {
+                        Text(
+                            testOutput.orEmpty(),
+                            color = if (testOutput.orEmpty().startsWith("FAILED")) DevxColors.Danger else DevxColors.Success,
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
                     }
                 }
             }

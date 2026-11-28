@@ -274,6 +274,8 @@ export default function App() {
               onRefreshProjects={refreshProjects}
               agentRuns={agentRuns}
               onRefreshAgentRuns={refreshAgentRuns}
+              modelState={modelState}
+              onNavigate={setSection}
             />
           )}
 

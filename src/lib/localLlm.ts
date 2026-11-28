@@ -103,6 +103,11 @@ class LocalLlmEngine {
     );
   }
 
+  private getSafeWasmThreads(): number {
+    const isolated = typeof crossOriginIsolated !== 'undefined' && crossOriginIsolated;
+    return isolated ? Math.max(1, Math.min(8, this.config.threads)) : 1;
+  }
+
   /**
    * Loads a user-imported local .gguf file directly into llama.cpp WASM memory.
    */
@@ -124,7 +129,7 @@ class LocalLlmEngine {
       const instance = this.createWllamaInstance();
       await instance.loadModel([file], {
         n_ctx: this.config.contextLength,
-        n_threads: this.config.threads,
+        n_threads: this.getSafeWasmThreads(),
       });
       this.wllama = instance;
       this.state = {
@@ -178,7 +183,7 @@ class LocalLlmEngine {
       const instance = this.createWllamaInstance();
       await instance.loadModelFromUrl(item.downloadUrl, {
         n_ctx: Math.min(this.config.contextLength, item.contextLength),
-        n_threads: this.config.threads,
+        n_threads: this.getSafeWasmThreads(),
         useCache: true,
         signal: this.abortController.signal,
         progressCallback: ({ loaded, total }) => {
