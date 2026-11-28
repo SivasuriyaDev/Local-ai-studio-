@@ -137,7 +137,7 @@ export function buildProjectScaffoldFromPrompt(prompt: string): ScaffoldPlan {
         },
         {
           path: 'gradle/wrapper/gradle-wrapper.properties',
-          content: `distributionBase=GRADLE_USER_HOME\ndistributionPath=wrapper/dists\ndistributionUrl=https\\://services.gradle.org/distributions/gradle-8.13-bin.zip\nzipStoreBase=GRADLE_USER_HOME\nzipStorePath=wrapper/dists\n`,
+          content: `distributionBase=GRADLE_USER_HOME\ndistributionPath=wrapper/dists\ndistributionUrl=https\\://services.gradle.org/distributions/gradle-8.14.3-bin.zip\nzipStoreBase=GRADLE_USER_HOME\nzipStorePath=wrapper/dists\n`,
         },
         {
           path: 'preview/index.html',
@@ -755,7 +755,7 @@ function buildDomainPreviewHtml(slugBase: string, prompt: string, target: Projec
       },
       {
         path: 'gradle/wrapper/gradle-wrapper.properties',
-        content: `distributionBase=GRADLE_USER_HOME\ndistributionPath=wrapper/dists\ndistributionUrl=https\\://services.gradle.org/distributions/gradle-8.13-bin.zip\nzipStoreBase=GRADLE_USER_HOME\nzipStorePath=wrapper/dists\n`,
+        content: `distributionBase=GRADLE_USER_HOME\ndistributionPath=wrapper/dists\ndistributionUrl=https\\://services.gradle.org/distributions/gradle-8.14.3-bin.zip\nzipStoreBase=GRADLE_USER_HOME\nzipStorePath=wrapper/dists\n`,
       },
       {
         path: '.github/workflows/build-android-apk.yml',

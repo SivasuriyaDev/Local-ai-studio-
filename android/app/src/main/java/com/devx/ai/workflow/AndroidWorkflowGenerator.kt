@@ -23,6 +23,21 @@ object AndroidWorkflowGenerator {
         } else {
             """            "extras;android;m2repository""""
         }
+        val llamaSyncStep = if (includeNdkCmake) {
+            """
+      - name: Sync pinned llama.cpp (b4800) for native on-device GGUF inference
+        shell: bash
+        working-directory: ${'$'}{{ steps.android_project.outputs.dir }}
+        run: |
+          set -euo pipefail
+          if [ -f "app/src/main/cpp/CMakeLists.txt" ] && [ ! -f "third_party/llama.cpp/CMakeLists.txt" ]; then
+            mkdir -p third_party
+            git clone --depth 1 --branch b4800 https://github.com/ggml-org/llama.cpp.git third_party/llama.cpp
+          fi
+"""
+        } else {
+            ""
+        }
         return """name: Build $safeName Android APK
 
 on:
@@ -53,7 +68,7 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-version: '8.13'
+          gradle-version: '8.14.3'
 
       - name: Configure Android SDK (native runner sdkmanager)
         shell: bash
@@ -97,10 +112,10 @@ $ndkLine
         run: |
           set -euo pipefail
           if [ ! -f "./gradlew" ]; then
-            gradle wrapper --gradle-version 8.13
+            gradle wrapper --gradle-version 8.14.3
           fi
           chmod +x ./gradlew
-
+$llamaSyncStep
       - name: Build Debug APK
         shell: bash
         working-directory: ${'$'}{{ steps.android_project.outputs.dir }}

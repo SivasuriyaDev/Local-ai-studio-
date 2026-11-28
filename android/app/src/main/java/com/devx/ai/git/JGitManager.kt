@@ -46,6 +46,8 @@ class JGitManager {
         }
     }
 
+    suspend fun initRepository(repoDir: File): Result<Unit> = ensureGitRepo(repoDir)
+
     suspend fun getOverview(repoDir: File): GitRepoOverview = withContext(Dispatchers.IO) {
         if (!File(repoDir, ".git").exists()) {
             return@withContext GitRepoOverview(false, "main", emptyList(), emptyList(), emptyList(), emptyList(), "")

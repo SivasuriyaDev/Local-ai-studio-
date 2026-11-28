@@ -659,7 +659,7 @@ class RagRetrievalTest {
   'docs/BUILD_INSTRUCTIONS.md': `# DEVX AI — Android APK Build Instructions
 
 ## Prerequisites
-- Android Studio Ladybug (2024.2+) or Gradle 8.11.1+
+- Android Studio Meerkat (2024.3+) or Gradle 8.14.3+
 - Android SDK Platform 35 + NDK r27 (27.2.12479018) + CMake 3.22.1
 - JDK 17
 
@@ -705,7 +705,7 @@ git clone --depth 1 https://github.com/ggerganov/llama.cpp third_party/llama.cpp
 
   'gradle/wrapper/gradle-wrapper.properties': `distributionBase=GRADLE_USER_HOME
 distributionPath=wrapper/dists
-distributionUrl=https\\://services.gradle.org/distributions/gradle-8.11.1-bin.zip
+distributionUrl=https\\://services.gradle.org/distributions/gradle-8.14.3-bin.zip
 networkTimeout=10000
 validateDistributionUrl=true
 zipStoreBase=GRADLE_USER_HOME

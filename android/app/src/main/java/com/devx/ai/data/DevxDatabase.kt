@@ -206,7 +206,7 @@ abstract class DevxDatabase : RoomDatabase() {
                     id = "seed-apk-workflow",
                     title = "GitHub Actions Node 24 Android APK Build Rules",
                     category = "error_solution",
-                    content = "Never reference secrets.* inside if: expressions (use env: + GITHUB_OUTPUT). Use actions/checkout@v6, actions/setup-java@v5, gradle/actions/setup-gradle@v6 (Gradle 8.13), actions/upload-artifact@v6, and native ANDROID_HOME sdkmanager.",
+                    content = "Never reference secrets.* inside if: expressions (use env: + GITHUB_OUTPUT). Use actions/checkout@v6, actions/setup-java@v5, gradle/actions/setup-gradle@v6 (Gradle 8.14.3), actions/upload-artifact@v6, and native ANDROID_HOME sdkmanager.",
                     updatedAt = now - 2000
                 )
             )

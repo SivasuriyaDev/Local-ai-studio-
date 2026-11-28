@@ -28,7 +28,7 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-version: '8.13'
+          gradle-version: '8.14.3'
 
       - name: Configure Android SDK (native runner sdkmanager)
         shell: bash
@@ -80,8 +80,8 @@ jobs:
         run: |
           set -euo pipefail
           if [ ! -f "./gradlew" ]; then
-            echo "Bootstrapping Gradle wrapper 8.13..."
-            gradle wrapper --gradle-version 8.13
+            echo "Bootstrapping Gradle wrapper 8.14.3..."
+            gradle wrapper --gradle-version 8.14.3
           fi
           chmod +x ./gradlew
 

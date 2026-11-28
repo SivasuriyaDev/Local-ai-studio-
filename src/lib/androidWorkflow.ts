@@ -28,7 +28,7 @@ export interface AndroidWorkflowOptions {
  * 3. Uses pre-installed `$ANDROID_HOME` sdkmanager directly instead of deprecated `android-actions/setup-android@v3`.
  * 4. Auto-detects the Android Gradle project directory (`android`, `.`, or nested `settings.gradle.kts`)
  *    so `cd` never fails with "No such file or directory".
- * 5. Pins Gradle 8.13 via `setup-gradle@v6` and auto-bootstraps `./gradlew` + `chmod +x`.
+ * 5. Pins Gradle 8.14.3 via `setup-gradle@v6` and auto-bootstraps `./gradlew` + `chmod +x`.
  */
 export function generateAndroidApkWorkflowYaml(options: AndroidWorkflowOptions): string {
   const safeName = options.appName.replace(/[^a-zA-Z0-9 ._-]/g, '').trim() || 'Android App';
@@ -42,6 +42,10 @@ export function generateAndroidApkWorkflowYaml(options: AndroidWorkflowOptions):
   const ndkInstallLine = options.includeNdkCmake
     ? `            "ndk;27.2.12479018" \\\n            "cmake;3.22.1"`
     : `            "extras;android;m2repository"`;
+
+  const llamaSyncStep = options.includeNdkCmake
+    ? `\n      - name: Sync pinned llama.cpp (b4800) for native on-device GGUF inference\n        shell: bash\n        working-directory: \${{ steps.android_project.outputs.dir }}\n        run: |\n          set -euo pipefail\n          if [ -f "app/src/main/cpp/CMakeLists.txt" ] && [ ! -f "third_party/llama.cpp/CMakeLists.txt" ]; then\n            mkdir -p third_party\n            git clone --depth 1 --branch b4800 https://github.com/ggml-org/llama.cpp.git third_party/llama.cpp\n          fi\n`
+    : '';
 
   return `name: Build ${safeName} Android APK
 
@@ -73,7 +77,7 @@ jobs:
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
         with:
-          gradle-version: '8.13'
+          gradle-version: '8.14.3'
 
       - name: Configure Android SDK (native runner sdkmanager)
         shell: bash
@@ -124,11 +128,11 @@ ${ndkInstallLine}
         run: |
           set -euo pipefail
           if [ ! -f "./gradlew" ]; then
-            echo "Bootstrapping Gradle wrapper 8.13..."
-            gradle wrapper --gradle-version 8.13
+            echo "Bootstrapping Gradle wrapper 8.14.3..."
+            gradle wrapper --gradle-version 8.14.3
           fi
           chmod +x ./gradlew
-
+${llamaSyncStep}
       - name: Build Debug APK
         shell: bash
         working-directory: \${{ steps.android_project.outputs.dir }}

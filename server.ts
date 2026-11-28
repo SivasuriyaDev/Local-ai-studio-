@@ -818,7 +818,7 @@ app.post('/api/projects/:projectId/workflow/android-apk', (req, res) => {
       fs.mkdirSync(path.dirname(wrapperProps), { recursive: true });
       fs.writeFileSync(
         wrapperProps,
-        `distributionBase=GRADLE_USER_HOME\ndistributionPath=wrapper/dists\ndistributionUrl=https\\://services.gradle.org/distributions/gradle-8.13-bin.zip\nzipStoreBase=GRADLE_USER_HOME\nzipStorePath=wrapper/dists\n`,
+        `distributionBase=GRADLE_USER_HOME\ndistributionPath=wrapper/dists\ndistributionUrl=https\\://services.gradle.org/distributions/gradle-8.14.3-bin.zip\nzipStoreBase=GRADLE_USER_HOME\nzipStorePath=wrapper/dists\n`,
         'utf8',
       );
     }
@@ -1863,7 +1863,7 @@ async function executeApprovedAgentRun(run: AgentRun, accessToken: string | null
         {
           title: 'Validate project structure & APK workflow',
           detail: scaffold.files.some((f) => f.path.endsWith('build-android-apk.yml'))
-            ? 'Verified Node 24 Android APK GitHub Actions workflow & Gradle 8.13 wrapper'
+            ? 'Verified Node 24 Android APK GitHub Actions workflow & Gradle 8.14.3 wrapper'
             : `Verified ${scaffold.target} entry files and manifests`,
           status: 'done',
         },

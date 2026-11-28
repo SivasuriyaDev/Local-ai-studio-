@@ -117,7 +117,7 @@ class WorkspaceManager(
         writeFile(
             projectId,
             "gradle/wrapper/gradle-wrapper.properties",
-            "distributionBase=GRADLE_USER_HOME\ndistributionPath=wrapper/dists\ndistributionUrl=https\\://services.gradle.org/distributions/gradle-8.13-bin.zip\nzipStoreBase=GRADLE_USER_HOME\nzipStorePath=wrapper/dists\n"
+            "distributionBase=GRADLE_USER_HOME\ndistributionPath=wrapper/dists\ndistributionUrl=https\\://services.gradle.org/distributions/gradle-8.14.3-bin.zip\nzipStoreBase=GRADLE_USER_HOME\nzipStorePath=wrapper/dists\n"
         )
         return yaml
     }
@@ -160,7 +160,7 @@ class WorkspaceManager(
         val dir = projectDir(cleanName)
         dir.mkdirs()
         if (!File(dir, ".git").exists()) {
-            runCatching { gitManager.initRepository(dir) }
+            gitManager.ensureGitRepo(dir)
         }
         WorkspaceProject(
             id = cleanName,
@@ -204,11 +204,9 @@ class WorkspaceManager(
         }
 
         if (!File(dir, ".git").exists()) {
-            runCatching { gitManager.initRepository(dir) }
+            gitManager.ensureGitRepo(dir)
         }
-        val committed = runCatching {
-            gitManager.commitAll(dir, commitMessage.take(72))
-        }.isSuccess
+        val committed = gitManager.commitAll(dir, commitMessage.take(72)).isSuccess
 
         val previewEntry = findPreviewHtml(cleanId).first
         AiWriteReport(

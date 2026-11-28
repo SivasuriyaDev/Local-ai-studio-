@@ -27,7 +27,6 @@ android {
             cmake {
                 cppFlags += listOf("-std=c++17", "-O3")
                 arguments += listOf(
-                    "-DCMAKE_BUILD_TYPE=Release",
                     "-DBUILD_SHARED_LIBS=OFF",
                     "-DGGML_OPENMP=OFF",
                     "-DGGML_LLAMAFILE=OFF",

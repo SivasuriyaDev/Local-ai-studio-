@@ -1,14 +1,14 @@
 # DEVX AI — Android APK Build Instructions
 
 ## Prerequisites
-- Android Studio Meerkat (2024.3+) or Gradle 8.13+
+- Android Studio Meerkat (2024.3+) or Gradle 8.14.3+
 - Android SDK Platform 35 + NDK r27 (27.2.12479018) + CMake 3.22.1
 - JDK 17
 
 ## Step 1: Sync llama.cpp Native Engine (Optional for Full Native Inference)
 ```bash
 mkdir -p third_party
-git clone --depth 1 https://github.com/ggerganov/llama.cpp third_party/llama.cpp
+git clone --depth 1 --branch b4800 https://github.com/ggml-org/llama.cpp.git third_party/llama.cpp
 ```
 
 ## Step 2: Build Debug APK
